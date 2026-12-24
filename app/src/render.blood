@@ -1,30 +1,49 @@
 /// Pixels: speculative renders on every core, and the instant guess that covers for them.
 namespace manday.render
 
-/// One speculative piece of work: a ticket and everything needed to honour it.
-@derive(Copy)
-pub struct Job {
-    pub ticket: manday.session.Ticket
+/// Everything that decides a full picture's pixels. Two pictures of equal scenes are the same, so
+/// a finished one stays true for ever and can be stored under its scene.
+@derive(Copy, Eq)
+pub struct Scene {
     pub view: manday.viewport.View
-    pub limit: manday.viewport.Limit
+    pub boost: i32
     pub palette: manday.palette.Palette
     /// Window size in pixels.
     pub w: manday.viewport.Dim
     pub h: manday.viewport.Dim
 }
 
-/// An RGBA8 image of `view`, `w` by `h` samples, stretched over a window of any size with the
-/// same `aspect` (width over height).
+/// Width over height.
+pub fn Scene.aspect(s: Scene) -> f64 {
+    let w: u64 = s.w
+    let h: u64 = s.h
+    w.to_f64() / h.to_f64()
+}
+
+/// Bytes that a full picture takes.
+pub fn Scene.bytes(s: Scene) -> u64 {
+    let w: u64 = s.w
+    let h: u64 = s.h
+    w * h * 4
+}
+
+/// One speculative piece of work: a ticket and what it is for.
+@derive(Copy)
+pub struct Job { pub ticket: manday.session.Ticket, pub scene: Scene }
+
+/// An RGBA8 image of `scene`, `w` by `h` samples.
 pub struct Picture {
-    pub view: manday.viewport.View
-    pub aspect: f64
+    pub scene: Scene
     pub w: manday.viewport.Dim
     pub h: manday.viewport.Dim
     pub px: Vec<u8>
 }
 
+/// Whether there is a sample for every pixel.
+pub fn Picture.full(p: Picture) -> bool { p.w == p.scene.w && p.h == p.scene.h }
+
 /// A job's outcome. `complete` is false when the worker abandoned rows because a newer
-/// generation had started; such a picture must not be shown.
+/// generation had started; such a picture must be neither shown nor stored.
 pub struct Outcome {
     pub ticket: manday.session.Ticket
     pub picture: Picture
@@ -73,23 +92,21 @@ pub fn render(job: Job, live: std.sync.Atomic<u64>) -> Outcome
     needs { std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
     let began = std.sys.Clock.now()
     let step = job.ticket.stage.step()
-    let w = samples(job.w, step)
-    let h = samples(job.h, step)
+    let scene = job.scene
+    let w = samples(scene.w, step)
+    let h = samples(scene.h, step)
     let cols: u64 = w
     let rows: u64 = h
-    let wide: u64 = job.w
-    let high: u64 = job.h
-    let aspect = wide.to_f64() / high.to_f64()
-    let span: f64 = job.view.span
-    let dx = span * aspect / cols.to_f64()
+    let span = scene.view.height()
+    let dx = span * scene.aspect() / cols.to_f64()
     let dy = span / rows.to_f64()
-    let x0 = job.view.re() + (0.5 - cols.to_f64() * 0.5) * dx
-    let y0 = job.view.im() + (0.5 - rows.to_f64() * 0.5) * dy
-    let table = job.palette.table()
+    let x0 = scene.view.re() + (0.5 - cols.to_f64() * 0.5) * dx
+    let y0 = scene.view.im() + (0.5 - rows.to_f64() * 0.5) * dy
+    let table = scene.palette.table()
     let px = Vec.zeroed_u8(cols * rows * 4)
     let torn = std.sync.Atomic.new(false)
     let gen = job.ticket.gen
-    let limit = job.limit
+    let limit = scene.view.limit(scene.boost)
     std.tasks.par_for_chunks_mut(mut px, cols * 4) { y, mut row =>
         if live.load(.Acquire) == gen {
             paint_row(x0, dx, y0 + y.to_f64() * dy, limit, table, mut row)
@@ -100,48 +117,70 @@ pub fn render(job: Job, live: std.sync.Atomic<u64>) -> Outcome
     let ended = std.sys.Clock.now()
     Outcome {
         ticket: job.ticket
-        picture: Picture { view: job.view, aspect, w, h, px }
+        picture: Picture { scene, w, h, px }
         complete: !torn.load(.Acquire)
         cost_ns: if ended > began { ended - began } else { 0 }
     }
 }
 
-/// The optimistic frame: `old`'s pixels moved to where `view` puts them. Costs one lookup per
-/// pixel and iterates nothing. Parts that `old` never covered take the interior colour.
-pub fn guess(old: Picture, view: manday.viewport.View, w: manday.viewport.Dim, h: manday.viewport.Dim) -> Picture
-    needs { std.tasks.Tasks } {
-    let cols: u64 = w
-    let rows: u64 = h
-    let aspect = cols.to_f64() / rows.to_f64()
+/// Where an older picture's samples fall in a new scene: the sample under pixel `(x, y)` is
+/// `(bx + x * sx, by + y * sy)`.
+@derive(Copy)
+pub struct Placing { bx: f64, by: f64, sx: f64, sy: f64, w: f64, h: f64 }
+
+pub fn Placing.new(old: Picture, scene: Scene) -> Placing {
+    let cols: u64 = scene.w
+    let rows: u64 = scene.h
     let from_w: u64 = old.w
     let from_h: u64 = old.h
-    let from_span: f64 = old.view.span
-    let span: f64 = view.span
-    // Source sample = near + pixel * scale, along each axis. Subtracting the centres first keeps
-    // the precision that deep views need.
-    let kx = from_w.to_f64() / (from_span * old.aspect)
-    let ky = from_h.to_f64() / from_span
-    let sx = span * aspect / cols.to_f64() * kx
-    let sy = span / rows.to_f64() * ky
-    let bx = (view.re() - old.view.re()) * kx + from_w.to_f64() * 0.5 + (0.5 - cols.to_f64() * 0.5) * sx
-    let by = (view.im() - old.view.im()) * ky + from_h.to_f64() * 0.5 + (0.5 - rows.to_f64() * 0.5) * sy
-    let px = Vec.zeroed_u8(cols * rows * 4)
-    let src = old.px.view_of()
-    std.tasks.par_for_chunks_mut(mut px, cols * 4) { y, mut row =>
-        let fy = by + y.to_f64() * sy
-        let in_y = fy >= 0.0 && fy < from_h.to_f64()
-        let line = fy.to_u64() * from_w
-        for x in 0..cols {
-            let fx = bx + x.to_f64() * sx
-            if in_y && fx >= 0.0 && fx < from_w.to_f64() {
-                let at = (line + fx.to_u64()) * 4
-                put(mut row, x, manday.palette.Rgb { r: src[at], g: src[at + 1], b: src[at + 2] })
-            } else {
-                put(mut row, x, manday.palette.INSIDE)
-            }
+    let (w, h) = (from_w.to_f64(), from_h.to_f64())
+    let view = scene.view
+    let was = old.scene.view
+    // Subtracting the centres first keeps the precision that deep views need.
+    let kx = w / (was.height() * old.scene.aspect())
+    let ky = h / was.height()
+    let sx = view.height() * scene.aspect() / cols.to_f64() * kx
+    let sy = view.height() / rows.to_f64() * ky
+    Placing {
+        bx: (view.re() - was.re()) * kx + w * 0.5 + (0.5 - cols.to_f64() * 0.5) * sx
+        by: (view.im() - was.im()) * ky + h * 0.5 + (0.5 - rows.to_f64() * 0.5) * sy
+        sx
+        sy
+        w
+        h
+    }
+}
+
+/// The pixels of a row that are still empty lie within `lo..hi`.
+@derive(Copy)
+pub struct Gap { pub lo: u64, pub hi: u64 }
+
+/// Fills the empty pixels of row `y` that `src` has samples for, and narrows `gap` to match. A
+/// pixel is empty while its alpha is 0. Costs one lookup per pixel and iterates nothing.
+pub fn Placing.fill(p: Placing, src: [u8], y: u64, mut row: [u8], mut gap: Gap) {
+    let fy = p.by + y.to_f64() * p.sy
+    if fy < 0.0 || fy >= p.h { return }
+    // Division gives the ends to within one pixel; the loops settle them.
+    let from = std.num.max(gap.lo, std.f64.clamp(-p.bx / p.sx - 1.0, 0.0, 8192.0).to_u64())
+    let to = std.num.min(gap.hi, std.f64.clamp((p.w - p.bx) / p.sx + 2.0, 0.0, 8192.0).to_u64())
+    while from < to && p.bx + from.to_f64() * p.sx < 0.0 { from += 1 }
+    while from < to && p.bx + (to - 1).to_f64() * p.sx >= p.w { to -= 1 }
+    if from >= to { return }
+    let line = fy.to_u64() * p.w.to_u64()
+    for x in from..to {
+        if row[x * 4 + 3] == 0 {
+            let at = (line + (p.bx + x.to_f64() * p.sx).to_u64()) * 4
+            put(mut row, x, manday.palette.Rgb { r: src[at], g: src[at + 1], b: src[at + 2] })
         }
     }
-    Picture { view, aspect, w, h, px }
+    if from == gap.lo { gap.lo = to } else if to == gap.hi { gap.hi = from }
+}
+
+/// Gives the pixels of a row that are still empty the interior colour.
+pub fn finish(mut row: [u8], gap: Gap) {
+    for x in gap.lo..gap.hi {
+        if row[x * 4 + 3] == 0 { put(mut row, x, manday.palette.INSIDE) }
+    }
 }
 
 /// The render worker: takes jobs until the channel closes.

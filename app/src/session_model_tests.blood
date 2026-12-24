@@ -10,26 +10,43 @@ pub enum Age { Current, Gone }
 pub enum Flight {
     None
     /// The worker is painting rows. `torn` means that it has skipped at least one.
-    Painting { stage: u8, age: Age, torn: bool }
+    Painting { stage: u8, age: Age, torn: bool, ahead: bool }
     /// The result is waiting in the channel.
-    Landed { stage: u8, age: Age, torn: bool }
+    Landed { stage: u8, age: Age, torn: bool, ahead: bool }
 }
 
+/// What the picture store has been given. One torn picture spoils it for good, as it could be
+/// recalled at any time.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Stock { Empty, Whole, Torn }
+
+fn add(stock: Stock, torn: bool) -> Stock { if torn || stock is .Torn { .Torn } else { .Whole } }
+
+/// `ahead` marks a render for a view that is not on screen.
+///
 /// `shown` is 0 to 3 for a guess that waits for that stage, and 4 to 7 for real samples of stage
 /// `shown - 4`. `sound` is the ghost variable: whether the pixels on screen are whole and belong
 /// to the current view whenever the window claims that they are real.
 @derive(Copy, Eq, Ord, Hash, Show)
-pub struct Scene { pub flight: Flight, pub shown: u8, pub sound: bool, pub inputs: u8 }
+pub struct Scene { pub flight: Flight, pub shown: u8, pub sound: bool, pub stock: Stock, pub inputs: u8 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
-pub enum Act { Input { first: u8 }, Issue, Skip, Land, Settle }
+pub enum Act { Input { first: u8 }, Recall, Issue, Speculate, Skip, Land, Settle }
 
 /// What a mutant leaves out, to show that the invariants notice.
 @derive(Copy, Eq)
-pub enum Bug { None, IgnoreAge, IgnoreTorn, ForgetFlight }
+pub enum Bug { None, IgnoreAge, IgnoreTorn, IgnorePurpose, ForgetFlight }
 
 @derive(Copy)
 pub struct Protocol { pub inputs: u8, pub bug: Bug }
+
+fn outdate(f: Flight) -> Flight {
+    match f {
+        .None => .None
+        .Painting { stage, torn, ahead, .. } => .Painting { stage, age: .Gone, torn, ahead }
+        .Landed { stage, torn, ahead, .. } => .Landed { stage, age: .Gone, torn, ahead }
+    }
+}
 
 fn wanted(shown: u8) -> Option<u8> {
     if shown < 4 { .Some(shown) } else if shown < 7 { .Some(shown - 3) } else { .None }
@@ -37,11 +54,13 @@ fn wanted(shown: u8) -> Option<u8> {
 
 impl verify.Model<Scene, Act> for Protocol {
     fn init(m: Self, mut out: Vec<Scene>) {
-        out.push(Scene { flight: .None, shown: 0, sound: true, inputs: m.inputs })
+        out.push(Scene { flight: .None, shown: 0, sound: true, stock: .Empty, inputs: m.inputs })
     }
     fn actions(_m: Self, _s: Scene, mut out: Vec<Act>) {
         for i: u8 in 0..4 { out.push(Act.Input(i)) }
+        out.push(.Recall)
         out.push(.Issue)
+        out.push(.Speculate)
         out.push(.Skip)
         out.push(.Land)
         out.push(.Settle)
@@ -50,42 +69,51 @@ impl verify.Model<Scene, Act> for Protocol {
         match a {
             .Input { first } => {
                 if s.inputs == 0 { return .None }
-                let flight: Flight = match s.flight {
-                    .None => .None
-                    .Painting { stage, torn, .. } => .Painting { stage, age: .Gone, torn }
-                    .Landed { stage, torn, .. } => .Landed { stage, age: .Gone, torn }
-                }
-                .Some(Scene { flight, shown: first, sound: true, inputs: s.inputs - 1 })
+                .Some(Scene { flight: outdate(s.flight), shown: first, sound: true, stock: s.stock, inputs: s.inputs - 1 })
+            }
+            // Input that asks for a view in the store.
+            .Recall => {
+                if s.inputs == 0 || s.stock is .Empty { return .None }
+                .Some(Scene { flight: outdate(s.flight), shown: 7, sound: s.stock is .Whole, stock: s.stock, inputs: s.inputs - 1 })
             }
             .Issue => {
                 if !(s.flight is .None) { return .None }
                 let .Some(stage) = wanted(s.shown) else { return .None }
-                .Some(Scene { flight: .Painting { stage, age: .Current, torn: false }, ..s })
+                .Some(Scene { flight: .Painting { stage, age: .Current, torn: false, ahead: false }, ..s })
+            }
+            .Speculate => {
+                if !(s.flight is .None) || wanted(s.shown) is .Some(_) { return .None }
+                .Some(Scene { flight: .Painting { stage: 3, age: .Current, torn: false, ahead: true }, ..s })
             }
             // A worker skips rows only once it has seen a newer generation. Until then it may
             // race past the change and finish an outdated frame whole.
             .Skip => {
-                let .Painting { stage, age, torn } = s.flight else { return .None }
+                let .Painting { stage, age, torn, ahead } = s.flight else { return .None }
                 if age != .Gone || torn { return .None }
-                .Some(Scene { flight: .Painting { stage, age, torn: true }, ..s })
+                .Some(Scene { flight: .Painting { stage, age, torn: true, ahead }, ..s })
             }
             .Land => {
-                let .Painting { stage, age, torn } = s.flight else { return .None }
-                .Some(Scene { flight: .Landed { stage, age, torn }, ..s })
+                let .Painting { stage, age, torn, ahead } = s.flight else { return .None }
+                .Some(Scene { flight: .Landed { stage, age, torn, ahead }, ..s })
             }
             .Settle => {
-                let .Landed { stage, age, torn } = s.flight else { return .None }
+                let .Landed { stage, age, torn, ahead } = s.flight else { return .None }
                 let stale = age == .Gone && !(m.bug is .IgnoreAge)
                 let partial = torn && !(m.bug is .IgnoreTorn)
                 let flight: Flight = if m.bug is .ForgetFlight { s.flight } else { .None }
-                if stale || partial { return .Some(Scene { flight, ..s }) }
-                .Some(Scene { flight, shown: stage + 4, sound: age == .Current && !torn, inputs: s.inputs })
+                if partial { return .Some(Scene { flight, ..s }) }
+                let stock = if stage == 3 { add(s.stock, torn) } else { s.stock }
+                if stale || (ahead && !(m.bug is .IgnorePurpose)) { return .Some(Scene { flight, stock, ..s }) }
+                .Some(Scene { flight, shown: stage + 4, sound: age == .Current && !torn && !ahead, stock, inputs: s.inputs })
             }
         }
     }
     fn check(_m: Self, s: Scene, mut broken: Vec<verify.FailureId>) {
         if !s.sound {
             broken.push(verify.FailureId.invariant("screen", verify.FailureKind.Custom("stale-or-torn")))
+        }
+        if s.stock is .Torn {
+            broken.push(verify.FailureId.invariant("store", verify.FailureKind.Custom("torn")))
         }
         // A torn frame that still counts as current would be rendered again for ever.
         if s.flight is .Painting { age: .Current, torn: true, .. } {
@@ -98,7 +126,9 @@ impl verify.Named<Act> for Protocol {
     fn action_name(_m: Self, a: Act) -> str {
         match a {
             .Input { first } => "input ${first}"
+            .Recall => "recall"
             .Issue => "issue"
+            .Speculate => "speculate"
             .Skip => "skip"
             .Land => "land"
             .Settle => "settle"
@@ -144,10 +174,11 @@ test "the checker catches each rule being dropped" {
     let age = verify.spec<Protocol, Scene, Act>(protocol(.IgnoreAge)).try_explore(.{ name: "optimistic" }).verdict
     verify.breaks("commit without checking the generation", age, op: .Some("screen")).assert_caught()
 
-    // The generation check alone already covers torn frames, because only outdated work tears.
-    // `complete` is defence in depth, so its mutant is expected to survive.
+    let purpose = verify.spec<Protocol, Scene, Act>(protocol(.IgnorePurpose)).try_explore(.{ name: "optimistic" }).verdict
+    verify.breaks("show a render that was made ahead", purpose, op: .Some("screen")).assert_caught()
+
     let torn = verify.spec<Protocol, Scene, Act>(protocol(.IgnoreTorn)).try_explore(.{ name: "optimistic" }).verdict
-    assert torn is .Proved { .. }
+    verify.breaks("store an unfinished picture", torn, op: .Some("store")).assert_caught()
 
     let sp = verify.spec<Protocol, Scene, Act>(protocol(.ForgetFlight))
     let space = sp.explore(.{ name: "optimistic" })
@@ -164,10 +195,10 @@ fn rank(s: manday.session.Stage) -> u8 {
 }
 
 /// The real `Session`, with the worker reduced to the ticket it holds and the facts it reports.
-pub struct Real { s: manday.session.Session, held: Option<manday.session.Ticket>, landed: bool, torn: bool, inputs: u8, sound: bool }
+pub struct Real { s: manday.session.Session, held: Option<manday.session.Ticket>, landed: bool, torn: bool, inputs: u8, sound: bool, stock: Stock }
 
 fn fresh() -> Real {
-    Real { s: manday.session.Session.new(.Eighth), held: .None, landed: false, torn: false, inputs: 3, sound: true }
+    Real { s: manday.session.Session.new(.Eighth), held: .None, landed: false, torn: false, inputs: 3, sound: true, stock: .Empty }
 }
 
 impl verify.Sut<Scene, Act> for Real {
@@ -180,8 +211,21 @@ impl verify.Sut<Scene, Act> for Real {
                 sut.s.invalidate(stage_of(first))
                 sut.sound = true
             }
+            .Recall => {
+                if sut.inputs == 0 || sut.stock is .Empty { fail verify.Refused {} }
+                sut.inputs -= 1
+                sut.s.invalidate(.Full)
+                sut.s.recall()
+                sut.sound = sut.stock is .Whole
+            }
             .Issue => {
                 let .Some(t) = sut.s.issue() else { fail verify.Refused {} }
+                sut.held = .Some(t)
+                sut.landed = false
+                sut.torn = false
+            }
+            .Speculate => {
+                let .Some(t) = sut.s.speculate() else { fail verify.Refused {} }
                 sut.held = .Some(t)
                 sut.landed = false
                 sut.torn = false
@@ -198,9 +242,9 @@ impl verify.Sut<Scene, Act> for Real {
             .Settle => {
                 let .Some(t) = sut.held else { fail verify.Refused {} }
                 if !sut.landed { fail verify.Refused {} }
-                if sut.s.settle(t, !sut.torn) is .Commit {
-                    sut.sound = t.gen == sut.s.generation() && !sut.torn
-                }
+                let verdict = sut.s.settle(t, !sut.torn)
+                if verdict == .Commit { sut.sound = t.gen == sut.s.generation() && !sut.torn && t.purpose == .Show }
+                if verdict != .Discard && t.stage == .Full { sut.stock = add(sut.stock, sut.torn) }
                 sut.held = .None
                 sut.landed = false
                 sut.torn = false
@@ -213,11 +257,12 @@ impl verify.Sut<Scene, Act> for Real {
             .Some(t) => {
                 let age: Age = if t.gen == sut.s.generation() { .Current } else { .Gone }
                 let stage = rank(t.stage)
-                if sut.landed { .Landed { stage, age, torn: sut.torn } } else { .Painting { stage, age, torn: sut.torn } }
+                let ahead = t.purpose == .Ahead
+                if sut.landed { .Landed { stage, age, torn: sut.torn, ahead } } else { .Painting { stage, age, torn: sut.torn, ahead } }
             }
         }
         let shown: u8 = match sut.s.shown() { .Guess(first) => rank(first), .Real(stage) => rank(stage) + 4 }
-        Scene { flight, shown, sound: sut.sound, inputs: sut.inputs }
+        Scene { flight, shown, sound: sut.sound, stock: sut.stock, inputs: sut.inputs }
     }
 }
 
@@ -230,7 +275,7 @@ test "the real session follows the model on every edge" {
 
 test "a result nobody is waiting for is discarded" {
     let s = manday.session.Session.new(.Full)
-    let stray = manday.session.Ticket { gen: 1, stage: .Full }
+    let stray = manday.session.Ticket { gen: 1, stage: .Full, purpose: .Show }
     assert s.settle(stray, true) == .Discard
     let t = s.issue() ?? stray
     assert s.issue() is .None

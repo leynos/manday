@@ -5,11 +5,14 @@ namespace manday.app
 pub enum Msg {
     Resize { info: ui.WindowInfo }
     Press { x: f64, y: f64, clicks: u32 }
-    Drag { x: f64, y: f64 }
+    Point { x: f64, y: f64 }
     Release
     Wheel { x: f64, y: f64, dy: f64 }
-    Zoom { factor: f64 }
+    /// Rungs of the zoom ladder; positive is closer.
+    Zoom { by: i32 }
     Pan { du: f64, dv: f64 }
+    /// Whole windows.
+    Screen { right: f64, down: f64 }
     Detail { by: i32 }
     Recolour
     Home
@@ -17,6 +20,12 @@ pub enum Msg {
     Quit
     Poll
 }
+
+/// Wheel travel per rung of the zoom ladder: one notch, as `ui` reports it.
+const NOTCH: f64 = 24.0
+
+/// How many polls the pointer has to rest before zooms on it are prepared: about 100 ms.
+const REST: u32 = 25
 
 pub struct State {
     pub view: manday.viewport.View
@@ -33,6 +42,17 @@ pub struct State {
     pub moved: bool
     pub grip: Option<(f64, f64)>
     pub help: bool
+    /// Where the pointer was last seen, in points.
+    pub pointer: Option<(f64, f64)>
+    /// Polls since the pointer moved.
+    pub rest: u32
+    pub climb: manday.viewport.Climb
+    /// Wheel travel that has not yet made up a notch.
+    pub turn: f64
+    /// Whether views may be left to render ahead of input, and how many of how many are ready.
+    pub ahead: bool
+    pub ready: u64
+    pub planned: u64
     /// Cost of the last committed render, and how many samples it took.
     pub cost_ns: u64
     pub cost_px: u64
@@ -52,6 +72,13 @@ pub fn State.new(w: f64, h: f64) -> State {
         moved: true
         grip: .None
         help: true
+        pointer: .None
+        rest: 0
+        climb: manday.viewport.Climb.start(manday.viewport.home(), 0.0, 0.0)
+        turn: 0.0
+        ahead: true
+        ready: 0
+        planned: 0
         cost_ns: 0
         cost_px: 0
     }
@@ -75,6 +102,43 @@ priv fn State.look(mut s: State, view: manday.viewport.View) {
     if view != s.view {
         s.view = view
         s.moved = true
+        s.ahead = true
+    }
+}
+
+pub fn State.scene(s: State) -> manday.render.Scene {
+    manday.render.Scene { view: s.view, boost: s.boost, palette: s.palette, w: s.w, h: s.h }
+}
+
+/// The run of zooms that the next zoom continues, or a new one if the pointer or the view has
+/// moved since. Zooms are on the pointer, or the centre until there is one.
+pub fn State.climbing(s: State) -> manday.viewport.Climb {
+    let at: (f64, f64) = match s.pointer { .Some(p) => s.offset(p.0, p.1), .None => (0.0, 0.0) }
+    let (u, v) = at
+    if s.climb.u == u && s.climb.v == v && s.climb.view() == s.view { return s.climb }
+    manday.viewport.Climb.start(s.view, u, v)
+}
+
+/// The scenes to render ahead of input. Zooms wait for the pointer to rest, because each place it
+/// passes would need its own.
+pub fn State.plan(s: State) -> Vec<manday.render.Scene> {
+    manday.ahead.plan(s.scene(), if s.rest >= REST { .Some(s.climbing()) } else { .None })
+}
+
+/// Whether `plan` is still going to grow.
+pub fn State.resting(s: State) -> bool { s.rest >= REST }
+
+priv fn State.zoom(mut s: State, by: i32) {
+    s.climb = s.climbing().step(by)
+    s.look(s.climb.view())
+}
+
+priv fn State.point(mut s: State, x: f64, y: f64) {
+    let to: Option<(f64, f64)> = .Some((x, y))
+    if s.pointer != to {
+        s.pointer = to
+        s.rest = 0
+        s.ahead = true
     }
 }
 
@@ -92,16 +156,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.w = w
                 s.h = h
                 s.moved = true
+                s.ahead = true
             }
         }
         .Press { x, y, clicks } => {
+            s.point(x, y)
             s.grip = .Some((x, y))
-            if clicks == 2 {
-                let (u, v) = s.offset(x, y)
-                s.look(s.view.zoom_at(u, v, 0.25))
-            }
+            if clicks == 2 { s.zoom(3) }
         }
-        .Drag { x, y } => {
+        .Point { x, y } => {
+            s.point(x, y)
             if s.grip is .Some(from) {
                 s.look(s.view.pan((from.0 - x) / s.pt_h, (from.1 - y) / s.pt_h))
                 s.grip = .Some((x, y))
@@ -109,27 +173,32 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Release => s.grip = .None
         .Wheel { x, y, dy } => {
-            let (u, v) = s.offset(x, y)
-            let turn = std.f64.clamp(dy, -240.0, 240.0)
-            s.look(s.view.zoom_at(u, v, std.f64.exp(turn * 0.004)))
+            s.point(x, y)
+            s.turn = std.f64.clamp(s.turn + dy, -10.0 * NOTCH, 10.0 * NOTCH)
+            let notches = (s.turn / NOTCH).to_i32()
+            s.turn -= notches.to_f64() * NOTCH
+            s.zoom(-notches)
         }
-        .Zoom { factor } => s.look(s.view.zoom_at(0.0, 0.0, factor))
+        .Zoom { by } => s.zoom(by)
         .Pan { du, dv } => s.look(s.view.pan(du, dv))
+        .Screen { right, down } => s.look(s.view.screen(s.scene().aspect(), right, down))
         .Detail { by } => {
             let next = std.num.clamp(s.boost + by, -4, 8)
             if next != s.boost {
                 s.boost = next
                 s.moved = true
+                s.ahead = true
             }
         }
         .Recolour => {
             s.palette = s.palette.next()
             s.moved = true
+            s.ahead = true
         }
         .Home => s.look(manday.viewport.home())
         .Help => s.help = !s.help
         .Quit => cmds.quit()
-        .Poll => {}
+        .Poll => if s.rest < REST { s.rest += 1 }
     }
 }
 
@@ -139,7 +208,7 @@ pub fn react(move e: ui.InputEvent) -> ui.Reply<Msg> {
     let y = e.y.to_f64()
     match e.kind {
         .Down { button: .Left, clicks } => .Send(.Press { x, y, clicks })
-        .Move => .Send(.Drag { x, y })
+        .Move => .Send(.Point { x, y })
         .Up { .. } => .Send(.Release)
         .Cancel => .Send(.Release)
         .Wheel { dy, .. } => .Send(.Wheel { x, y, dy: dy.to_f64() })
@@ -156,7 +225,7 @@ pub fn status(s: State) -> str {
     let zoom = s.view.magnification()
     let times = if zoom < 10000.0 { std.text.fmt_f64_fixed(zoom, 1) } else { std.text.fmt_f64_sci(zoom, 2) }
     let ms = std.text.fmt_f64_fixed(s.cost_ns.to_f64() / 1000000.0, 1)
-    "${times}x   ${top} iterations   ${quality}   ${ms} ms"
+    "${times}x   ${top} iterations   ${quality}   ${ms} ms   ahead ${s.ready}/${s.planned}"
 }
 
 pub fn place(view: manday.viewport.View) -> str {
@@ -167,11 +236,27 @@ pub fn place(view: manday.viewport.View) -> str {
 
 priv fn key(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
 
+/// A cross on the pointer: light on dark, open in the middle so that it hides nothing. The window
+/// host has no such cursor shape, so it is drawn.
+priv fn cross(mut c: ui.canvas.Ctx, x: f32, y: f32) {
+    let dark = ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.srgb(0, 0, 0, 0.7) }
+    let light = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(255, 255, 255, 1.0) }
+    for st in [dark, light] {
+        for (dx, dy) in [(1.0f32, 0.0f32), (-1.0f32, 0.0f32), (0.0f32, 1.0f32), (0.0f32, -1.0f32)] {
+            c.line(
+                ui.canvas.Pt { x: x + dx * 4.0, y: y + dy * 4.0 },
+                ui.canvas.Pt { x: x + dx * 14.0, y: y + dy * 14.0 },
+                st,
+            )
+        }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let full = ui.Box { w: .Fill, h: .Fill }
+    let window = ui.Size { w: s.pt_w.to_f32(), h: s.pt_h.to_f32() }
     v.stack("root", full) { mut v =>
-        v.image("picture", ui.Size { w: s.pt_w.to_f32(), h: s.pt_h.to_f32() }, s.image)
-        v.on_input({ move e => react(move e) })
+        v.image("picture", window, s.image)
         if s.help {
             v.col("inset", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(14.0) }) { mut v =>
                 let panel = v.style(ui.Style {
@@ -184,22 +269,30 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.col("panel", ui.Box { w: .Hug, h: .Hug, gap: 5.0, style: panel }) { mut v =>
                     v.text("status", status(s), strong)
                     v.text("place", place(s.view), soft)
-                    v.text("help1", "wheel or + -  zoom    drag or arrows  move    double-click  dive", soft)
-                    v.text("help2", "[ ]  detail    P  palette    R  reset    H  hide    Esc  quit", soft)
+                    v.text("help1", "wheel or + -  zoom    drag or arrows  move    Shift+arrows  next screen", soft)
+                    v.text("help2", "double-click  dive    [ ]  detail    P  palette    R  reset    H  hide    Esc  quit", soft)
                 }
             }
         }
+        if s.pointer is .Some(p) {
+            v.canvas("cross", window) { mut c, _t => cross(mut c, p.0.to_f32(), p.1.to_f32()) }
+        }
     }
+    v.on_input({ move e => react(move e) })
     let none = ui.Mods {}
     let shift = ui.Mods { shift: true }
-    v.key(key('+'), none, .Zoom(0.8))
-    v.key(key('+'), shift, .Zoom(0.8))
-    v.key(key('='), none, .Zoom(0.8))
-    v.key(key('-'), none, .Zoom(1.25))
+    v.key(key('+'), none, .Zoom(1))
+    v.key(key('+'), shift, .Zoom(1))
+    v.key(key('='), none, .Zoom(1))
+    v.key(key('-'), none, .Zoom(-1))
     v.key(.Left, none, .Pan { du: -0.1, dv: 0.0 })
     v.key(.Right, none, .Pan { du: 0.1, dv: 0.0 })
     v.key(.Up, none, .Pan { du: 0.0, dv: -0.1 })
     v.key(.Down, none, .Pan { du: 0.0, dv: 0.1 })
+    v.key(.Left, shift, .Screen { right: -1.0, down: 0.0 })
+    v.key(.Right, shift, .Screen { right: 1.0, down: 0.0 })
+    v.key(.Up, shift, .Screen { right: 0.0, down: -1.0 })
+    v.key(.Down, shift, .Screen { right: 0.0, down: 1.0 })
     v.key(key('['), none, .Detail(-1))
     v.key(key(']'), none, .Detail(1))
     v.key(key('p'), none, .Recolour)

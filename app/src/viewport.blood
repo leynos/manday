@@ -83,3 +83,46 @@ pub fn View.limit(view: View, boost: i32) -> Limit {
     let depth = std.f64.log2(std.f64.max(view.magnification(), 1.0))
     limit_near((256.0 + 96.0 * depth) * std.f64.exp2(boost.to_f64()))
 }
+
+/// The view `right` and `down` whole windows away, for a window `aspect` times as wide as high.
+pub fn View.screen(view: View, aspect: f64, right: f64, down: f64) -> View { view.pan(right * aspect, down) }
+
+/// A place on the zoom ladder: positive is closer. The magnifications are 1, 2, 3, 5, 8, 13 and
+/// so on, and their reciprocals. Rung 64 is past what `Span` spans end to end.
+pub type Rung = i32 where self >= -64 && self <= 64
+
+/// How much closer than its foot rung `n` of the ladder is.
+pub fn ladder(rung: Rung) -> f64 {
+    let n: i32 = rung
+    let a: f64 = 1.0
+    let b: f64 = 2.0
+    for _ in 0..std.num.max(n, -n) {
+        let c = a + b
+        a = b
+        b = c
+    }
+    if n < 0 { 1.0 / a } else { a }
+}
+
+/// A run of zooms on one point. Every step is taken from `from`, so the views it visits can be
+/// predicted exactly, and going back down returns to the very view that it left.
+@derive(Copy, Eq, Show)
+pub struct Climb { pub from: View, pub u: f64, pub v: f64, pub rung: Rung }
+
+pub fn Climb.start(from: View, u: f64, v: f64) -> Climb { Climb { from, u, v, rung: Rung(0) } }
+
+pub fn Climb.view(c: Climb) -> View { c.from.zoom_at(c.u, c.v, 1.0 / ladder(c.rung)) }
+
+/// Moves `by` rungs, stopping where a further one would change nothing.
+pub fn Climb.step(c: Climb, by: i32) -> Climb {
+    let at = c
+    let one: i32 = if by < 0 { -1 } else { 1 }
+    for _ in 0..std.num.max(by, -by) {
+        let n: i32 = at.rung
+        let .Some(rung) = Rung.check(n + one) else { return at }
+        let next = Climb { rung, ..at }
+        if next.view() == at.view() { return at }
+        at = next
+    }
+    at
+}

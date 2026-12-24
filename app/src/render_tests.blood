@@ -2,12 +2,8 @@ namespace manday.render.tests
 
 fn job(stage: manday.session.Stage, w: manday.viewport.Dim, h: manday.viewport.Dim) -> manday.render.Job {
     manday.render.Job {
-        ticket: manday.session.Ticket { gen: 1, stage }
-        view: manday.viewport.home()
-        limit: 200
-        palette: .Ember
-        w
-        h
+        ticket: manday.session.Ticket { gen: 1, stage, purpose: .Show }
+        scene: manday.render.Scene { view: manday.viewport.home(), boost: 0, palette: .Ember, w, h }
     }
 }
 
@@ -47,28 +43,35 @@ test "each stage samples the whole window" {
     }
 }
 
+fn screen() -> manday.store.Store needs { std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
+    let st = manday.store.Store.new(0)
+    let out = manday.render.render(job(.Full, 160, 90), std.sync.Atomic.new(1u64))
+    st.present(out.picture, [])
+    st
+}
+
 test "guessing an unmoved view changes nothing" {
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
-        let live = std.sync.Atomic.new(1u64)
-        let out = manday.render.render(job(.Full, 160, 90), live)
-        let again = manday.render.guess(out.picture, manday.viewport.home(), 160, 90)
-        assert again.px == out.picture.px
+        let st = screen()
+        assert st.shown is .Some(p) && st.guess(p.scene) == p.px
     }
 }
 
 /// The guess is a claim about where old pixels land. A pan by whole pixels has an exact answer.
 test "a panned guess is the old picture shifted" (seed: u64) {
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
-        let live = std.sync.Atomic.new(1u64)
-        let out = manday.render.render(job(.Full, 160, 90), live)
+        let st = screen()
         let by = 1 + seed * 7
-        let view = manday.viewport.home().pan(by.to_f64() / 90.0, 0.0)
-        let moved = manday.render.guess(out.picture, view, 160, 90)
+        let .Some(p) = st.shown else {
+            assert false
+            return
+        }
+        let moved = st.guess(manday.render.Scene { view: p.scene.view.pan(by.to_f64() / 90.0, 0.0), ..p.scene })
         for y in 0..90 {
             for x in 0..(159 - by) {
                 let to = (y * 160 + x) * 4
                 let from = (y * 160 + x + by) * 4
-                assert moved.px[to] == out.picture.px[from]
+                assert moved[to] == p.px[from]
             }
         }
     }

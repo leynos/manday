@@ -79,3 +79,19 @@ test "refinements refuse what lies outside them" {
     let widest: u64 = manday.viewport.dim_near(1000000)
     assert widest == 8192
 }
+
+test "the ladder is the Fibonacci numbers and their reciprocals" {
+    for (rung, want) in [(0i32, 1.0f64), (1i32, 2.0f64), (2i32, 3.0f64), (3i32, 5.0f64), (4i32, 8.0f64), (5i32, 13.0f64), (-1i32, 0.5f64), (-3i32, 0.2f64)] {
+        assert manday.viewport.ladder(manday.viewport.Rung(rung)) == want
+    }
+}
+
+test "climbing up and back down returns to the same view" {
+    verify.property(seed: 13, trials: 2000) { mut t =>
+        let foot = manday.viewport.Climb.start(manday.viewport.home(), between(mut t, -0.9, 0.9), between(mut t, -0.5, 0.5))
+        let up = 1 + t.pick(100).to_i32()
+        let top = foot.step(up)
+        let n: i32 = top.rung
+        top.step(-n) == foot && top.view().height() < foot.view().height()
+    }
+}

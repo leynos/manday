@@ -23,15 +23,75 @@ test "scrolling up over a point zooms in on it" {
 test "the picture follows the pointer while dragging and not after" {
     let s = started()
     let x0 = s.view.re()
-    send(mut s, .Drag { x: 50.0, y: 0.0 })
+    send(mut s, .Point { x: 50.0, y: 0.0 })
     assert !s.moved
     send(mut s, .Press { x: 100.0, y: 100.0, clicks: 1 })
-    send(mut s, .Drag { x: 180.0, y: 100.0 })
+    send(mut s, .Point { x: 180.0, y: 100.0 })
     assert s.view.re() < x0
     let held = s.view
     send(mut s, .Release)
-    send(mut s, .Drag { x: 400.0, y: 100.0 })
+    send(mut s, .Point { x: 400.0, y: 100.0 })
     assert s.view == held
+}
+
+test "each wheel notch climbs one rung, and scrolling back returns" {
+    let s = started()
+    let home = s.view
+    let spans: Vec<f64> = []
+    for _ in 0..4 {
+        send(mut s, .Wheel { x: 300.0, y: 500.0, dy: -24.0 })
+        spans.push(home.height() / s.view.height())
+    }
+    for (i, want) in [(0u64, 2.0f64), (1u64, 3.0f64), (2u64, 5.0f64), (3u64, 8.0f64)] {
+        assert std.f64.abs(spans[i] - want) < 0.000000001
+    }
+    send(mut s, .Wheel { x: 300.0, y: 500.0, dy: 96.0 })
+    assert s.view == home
+}
+
+test "a touchpad's small steps add up to a notch" {
+    let s = started()
+    for _ in 0..5 { send(mut s, .Wheel { x: 300.0, y: 500.0, dy: -4.0 }) }
+    assert !s.moved
+    send(mut s, .Wheel { x: 300.0, y: 500.0, dy: -4.0 })
+    assert s.moved
+}
+
+fn rested(mut s: manday.app.State) { for _ in 0..25 { send(mut s, .Poll) } }
+
+test "zooms are prepared once the pointer rests" {
+    let s = started()
+    send(mut s, .Point { x: 300.0, y: 500.0 })
+    assert s.plan().len() == 8
+    rested(mut s)
+    assert s.plan().len() > 8
+    s.ahead = false
+    send(mut s, .Point { x: 301.0, y: 500.0 })
+    assert s.ahead && s.plan().len() == 8
+}
+
+/// The point of the plan: whatever comes next has been rendered, bit for bit the same view.
+test "wheel, zoom keys and screen moves all land on planned scenes" {
+    let moves: Vec<manday.app.Msg> = [
+        .Zoom(1), .Zoom(-1), .Zoom(3)
+        .Wheel { x: 300.0, y: 500.0, dy: -24.0 }, .Wheel { x: 300.0, y: 500.0, dy: 24.0 }
+        .Wheel { x: 300.0, y: 500.0, dy: -120.0 }
+        .Press { x: 300.0, y: 500.0, clicks: 2 }
+        .Screen { right: 1.0, down: 0.0 }, .Screen { right: -1.0, down: 0.0 }
+        .Screen { right: 0.0, down: 1.0 }, .Screen { right: 0.0, down: -1.0 }
+    ]
+    // Also from part-way up the ladder, where the climb goes on from its foot.
+    for start in 0..4 {
+        for m in moves {
+            let s = started()
+            send(mut s, .Point { x: 300.0, y: 500.0 })
+            send(mut s, .Zoom(start.to_i32()))
+            rested(mut s)
+            let plan = s.plan()
+            send(mut s, m)
+            assert plan.contains(s.scene())
+        }
+    }
 }
 
 test "messages that change nothing cost no render" {

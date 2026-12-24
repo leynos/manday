@@ -1,0 +1,108 @@
+/// Finished pictures: the one on screen, and others kept because input may ask for them.
+namespace manday.store
+
+pub struct Store {
+    /// The last real picture on screen. It may be coarse.
+    pub shown: Option<manday.render.Picture>
+    /// Full pictures, oldest first.
+    priv kept: Vec<manday.render.Picture>
+    /// The most bytes that `kept` may hold.
+    priv budget: u64
+}
+
+pub fn Store.new(budget: u64) -> Store { Store { shown: .None, kept: [], budget } }
+
+/// How many full pictures the size of `scene` fit.
+pub fn Store.room(st: Store, scene: manday.render.Scene) -> u64 { st.budget / scene.bytes() }
+
+pub fn Store.has(st: Store, scene: manday.render.Scene) -> bool { st.kept.any { p => p.scene == scene } }
+
+/// Stores `p` if it is full, then drops the oldest pictures over budget, those outside `plan`
+/// first.
+pub fn Store.keep(mut st: Store, move p: manday.render.Picture, plan: Vec<manday.render.Scene>) {
+    if !p.full() || st.has(p.scene) { return }
+    st.kept.push(move p)
+    let held: u64 = 0
+    for q in st.kept { held += q.px.len() }
+    while held > st.budget {
+        let out: u64 = 0
+        for i in 0..st.kept.len() {
+            if !plan.contains(st.kept[i].scene) {
+                out = i
+                break
+            }
+        }
+        let gone = st.kept.remove(out) catch { std.NotFound {} => return }
+        held -= gone.px.len()
+    }
+}
+
+/// Puts `p` on screen and keeps what was there.
+pub fn Store.present(mut st: Store, move p: manday.render.Picture, plan: Vec<manday.render.Scene>) {
+    let old = std.mem.replace(mut st.shown, .Some(move p))
+    if move old is .Some(q) { st.keep(move q, plan) }
+}
+
+/// Moves the stored picture of `scene`, if there is one, on screen.
+pub fn Store.recall(mut st: Store, scene: manday.render.Scene, plan: Vec<manday.render.Scene>) -> bool {
+    let .Some(at) = st.kept.find_index({ p => p.scene == scene }) else { return false }
+    let p = st.kept.remove(at) catch { std.NotFound {} => return false }
+    st.present(move p, plan)
+    true
+}
+
+/// How a picture bears on a scene. `miss` is how far its sample spacing is from the scene's, in
+/// thousandths of a doubling, and more if it was drawn in another style.
+priv struct Fit { at: u64, miss: u64, covers: bool, placing: manday.render.Placing }
+
+priv fn fit(at: u64, p: manday.render.Picture, scene: manday.render.Scene) -> Option<Fit> {
+    let a = p.scene.view
+    let b = scene.view
+    let half_a = a.height() * 0.5
+    let half_b = b.height() * 0.5
+    let off_x = std.f64.abs(a.re() - b.re())
+    let off_y = std.f64.abs(a.im() - b.im())
+    let (wide_a, wide_b) = (half_a * p.scene.aspect(), half_b * scene.aspect())
+    if off_x >= wide_a + wide_b || off_y >= half_a + half_b { return .None }
+    let rows: u64 = p.h
+    let want: u64 = scene.h
+    let miss = std.f64.abs(std.f64.log2(half_a / rows.to_f64() / (half_b / want.to_f64())))
+    let odd: u64 = if p.scene.palette == scene.palette && p.scene.boost == scene.boost { 0 } else { 1_000_000 }
+    .Some(Fit {
+        at
+        miss: (miss * 1000.0).to_u64() + odd
+        covers: off_x + wide_b <= wide_a && off_y + half_b <= half_a
+        placing: manday.render.Placing.new(p, scene)
+    })
+}
+
+/// The optimistic frame: `scene` pieced together from every picture that shows part of it, the
+/// best match first. Nothing is iterated.
+pub fn Store.guess(st: Store, scene: manday.render.Scene) -> Vec<u8> needs { std.tasks.Tasks } {
+    let fits: Vec<Fit> = []
+    let screen = st.kept.len()
+    if st.shown is .Some(p) {
+        if fit(screen, p, scene) is .Some(f) { fits.push(f) }
+    }
+    for i in 0..screen {
+        if fit(i, st.kept[i], scene) is .Some(f) { fits.push(f) }
+    }
+    fits.sort_by_key { f => f.miss }
+    // Nothing is left to fill after a picture that covers the whole window.
+    if fits.find_index({ f => f.covers }) is .Some(i) { fits.truncate(i + 1) }
+    let cols: u64 = scene.w
+    let px = Vec.zeroed_u8(scene.bytes())
+    std.tasks.par_for_chunks_mut(mut px, cols * 4) { y, mut row =>
+        let gap = manday.render.Gap { lo: 0, hi: cols }
+        for f in fits {
+            if gap.lo >= gap.hi { break }
+            if f.at < screen {
+                f.placing.fill(st.kept[f.at].px.view_of(), y, mut row, mut gap)
+            } else if st.shown is .Some(p) {
+                f.placing.fill(p.px.view_of(), y, mut row, mut gap)
+            }
+        }
+        manday.render.finish(mut row, gap)
+    }
+    px
+}

@@ -7,26 +7,47 @@ const HEIGHT: f32 = 800.0
 /// How often the window looks for finished work while some is in flight.
 const POLL_MS: i64 = 4
 
-/// Shows `picture` in the window's one image slot.
-priv fn show(mut r: ui.app.Runner<ui.app.Main, manday.app.Msg>, mut s: manday.app.State, picture: manday.render.Picture)
+/// Memory for pictures that are not on screen: at 1200 by 800, about 130 of them.
+const STORE_BYTES: u64 = 536_870_912
+
+/// Shows `px` in the window's one image slot.
+priv fn show(mut r: ui.app.Runner<ui.app.Main, manday.app.Msg>, mut s: manday.app.State, px: Vec<u8>, w: manday.viewport.Dim, h: manday.viewport.Dim)
     needs { ui.WindowHost } {
     let old = s.image
     let next = old
     let _ = r.with_window(ui.app.MAIN) { mut sh =>
-        next = sh.replace_image(old, picture.px, picture.w, picture.h)
+        next = sh.replace_image(old, px, w, h)
     }
     s.image = next
     r.invalidate(ui.app.MAIN)
 }
 
+/// Starts the next render that input has not asked for yet, or notes that none is left.
+priv fn look_ahead(mut s: manday.app.State, store: manday.store.Store, jobs: std.sync.Channel<manday.render.Job>) {
+    let plan = s.plan()
+    plan.truncate(store.room(s.scene()))
+    s.planned = plan.len()
+    s.ready = 0
+    let next: Option<manday.render.Scene> = .None
+    for scene in plan {
+        if store.has(scene) { s.ready += 1 } else if next is .None { next = .Some(scene) }
+    }
+    if next is .Some(scene) {
+        if s.session.speculate() is .Some(ticket) { let _ = jobs.try_send(manday.render.Job { ticket, scene }) }
+    } else if s.resting() {
+        s.ahead = false
+    }
+}
+
 /// Runs the window until it closes. Input is answered at once with a guess; a worker renders the
-/// truth, and only results that are still current reach the screen.
+/// truth, and only results that are still current reach the screen. While nothing else is wanted the
+/// worker renders the views that input is likely to ask for, so that they can be shown at once.
 pub fn explore() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
     let s = manday.app.State.new(WIDTH.to_f64(), HEIGHT.to_f64())
     let jobs = std.sync.Channel.new<manday.render.Job>(1)
     let done = std.sync.Channel.new<manday.render.Outcome>(1)
     let live = std.sync.Atomic.new(s.session.generation())
-    let truth: Option<manday.render.Picture> = .None
+    let store = manday.store.Store.new(STORE_BYTES)
     let opened = false
     scope {
         let worker = fork { manday.render.work(jobs, done, live) }
@@ -36,7 +57,7 @@ pub fn explore() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, ma
             { s, mut sh =>
                 sh.window(ui.app.MAIN, "Manday", WIDTH, HEIGHT)
                 sh.on_change({ info => .Resize { info } })
-                if s.moved || !s.session.idle() { sh.every("poll", std.time.millis(POLL_MS), .Poll) }
+                if s.moved || s.ahead || !s.session.idle() { sh.every("poll", std.time.millis(POLL_MS), .Poll) }
             },
             { _id, s, mut v => manday.app.draw(s, mut v) },
             { mut s, move msg, mut cmds => manday.app.update(mut s, move msg, mut cmds) },
@@ -46,23 +67,33 @@ pub fn explore() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, ma
                 s.moved = false
                 s.session.invalidate(manday.session.first_stage(s.full_cost()))
                 live.store(s.session.generation(), .Release)
-                if truth is .Some(old) {
-                    show(mut r, mut s, manday.render.guess(old, s.view, s.w, s.h))
+                if store.recall(s.scene(), s.plan()) {
+                    s.session.recall()
+                    if store.shown is .Some(p) { show(mut r, mut s, p.px, p.w, p.h) }
+                } else if store.shown is .Some(_) {
+                    show(mut r, mut s, store.guess(s.scene()), s.w, s.h)
                 }
             }
             if done.try_recv() is .Ok(out) {
-                if s.session.settle(out.ticket, out.complete) is .Commit {
-                    let w: u64 = out.picture.w
-                    let h: u64 = out.picture.h
-                    s.cost_ns = out.cost_ns
-                    s.cost_px = w * h
-                    show(mut r, mut s, out.picture)
-                    truth = .Some(move out.picture)
+                match s.session.settle(out.ticket, out.complete) {
+                    .Commit => {
+                        let w: u64 = out.picture.w
+                        let h: u64 = out.picture.h
+                        s.cost_ns = out.cost_ns
+                        s.cost_px = w * h
+                        show(mut r, mut s, out.picture.px, out.picture.w, out.picture.h)
+                        store.present(move out.picture, s.plan())
+                    }
+                    .Keep => store.keep(move out.picture, s.plan())
+                    .Discard => {}
                 }
             }
             if s.session.issue() is .Some(ticket) {
-                let job = manday.render.Job { ticket, view: s.view, limit: s.view.limit(s.boost), palette: s.palette, w: s.w, h: s.h }
-                let _ = jobs.try_send(job)
+                let _ = jobs.try_send(manday.render.Job { ticket, scene: s.scene() })
+            } else if s.ahead && s.session.idle() {
+                look_ahead(mut s, store, jobs)
+                // Polling ends here, so nothing else would draw the final count.
+                if !s.ahead { r.invalidate(ui.app.MAIN) }
             }
         }
         r.close()

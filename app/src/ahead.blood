@@ -1,0 +1,35 @@
+/// Which views input is likely to ask for next.
+namespace manday.ahead
+
+/// How many rungs of the zoom ladder to prepare each way: 2, 3, 5, 8 and 13 times.
+pub const RUNGS: i32 = 5
+
+priv fn add(mut out: Vec<manday.render.Scene>, now: manday.render.Scene, view: manday.viewport.View) {
+    let s = manday.render.Scene { view, ..now }
+    if s != now && !out.contains(s) { out.push(s) }
+}
+
+/// Offsets in whole windows, right and down.
+const SIDES: [(f64, f64); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+const CORNERS: [(f64, f64); 4] = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
+
+/// The scenes worth rendering while `now` is on screen, likeliest first: zooms along `climb`
+/// nearest rung first, with the four side screens and then the four corner screens after the
+/// first two. Without `climb` only the screens are listed.
+pub fn plan(now: manday.render.Scene, climb: Option<manday.viewport.Climb>) -> Vec<manday.render.Scene> {
+    let out: Vec<manday.render.Scene> = []
+    let aspect = now.aspect()
+    for n in 1..(RUNGS + 1) {
+        if climb is .Some(c) {
+            add(mut out, now, c.step(n).view())
+            add(mut out, now, c.step(-n).view())
+        }
+        if n == 1 {
+            for (x, y) in SIDES { add(mut out, now, now.view.screen(aspect, x, y)) }
+        }
+        if n == 2 {
+            for (x, y) in CORNERS { add(mut out, now, now.view.screen(aspect, x, y)) }
+        }
+    }
+    out
+}

@@ -21,16 +21,22 @@ pub fn Stage.finer(s: Stage) -> Option<Stage> {
     match s { .Eighth => .Some(.Quarter), .Quarter => .Some(.Half), .Half => .Some(.Full), .Full => .None }
 }
 
-/// Permission to render one stage of one generation.
+/// Whether a render is for the window, or for a view that input might ask for next.
 @derive(Copy, Eq, Show)
-pub struct Ticket { pub gen: u64, pub stage: Stage }
+pub enum Purpose { Show, Ahead }
+
+/// Permission to render one stage, for as long as generation `gen` lasts.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub gen: u64, pub stage: Stage, pub purpose: Purpose }
 
 /// What the window shows: a guess, with the stage that should replace it, or real samples.
 @derive(Copy, Eq, Show)
 pub enum Shown { Guess { first: Stage }, Real { stage: Stage } }
 
+/// What to do with a result: show it, store it for later, or drop it. A whole picture of a view
+/// that is not on screen is still a true picture of that view, so it is worth keeping.
 @derive(Copy, Eq, Show)
-pub enum Verdict { Commit, Discard }
+pub enum Verdict { Commit, Keep, Discard }
 
 @derive(Copy)
 pub struct Session {
@@ -64,16 +70,30 @@ pub fn Session.idle(s: Session) -> bool { s.flight is .None && wanted(s.shown) i
 pub fn Session.issue(mut s: Session) -> Option<Ticket> {
     if s.flight is .Some(_) { return .None }
     let .Some(stage) = wanted(s.shown) else { return .None }
-    let t = Ticket { gen: s.gen, stage }
+    let t = Ticket { gen: s.gen, stage, purpose: .Show }
     s.flight = .Some(t)
     .Some(t)
 }
+
+/// Hands out a ticket to render a view that is not on screen, but only while the window has all it
+/// wants. The next input outdates it like any other, so it never holds up a render for the window
+/// by more than a row.
+pub fn Session.speculate(mut s: Session) -> Option<Ticket> {
+    if !s.idle() { return .None }
+    let t = Ticket { gen: s.gen, stage: .Full, purpose: .Ahead }
+    s.flight = .Some(t)
+    .Some(t)
+}
+
+/// The caller has a stored full picture of the current view and shows that.
+pub fn Session.recall(mut s: Session) { s.shown = .Real(.Full) }
 
 /// Takes a worker's result back. `complete` is false when the worker abandoned rows.
 pub fn Session.settle(mut s: Session, t: Ticket, complete: bool) -> Verdict {
     if s.flight != .Some(t) { return .Discard }
     s.flight = .None
-    if !complete || t.gen != s.gen { return .Discard }
+    if !complete { return .Discard }
+    if t.purpose == .Ahead || t.gen != s.gen { return .Keep }
     s.shown = .Real(t.stage)
     .Commit
 }

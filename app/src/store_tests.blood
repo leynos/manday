@@ -1,0 +1,85 @@
+namespace manday.store.tests
+
+fn scene(view: manday.viewport.View) -> manday.render.Scene {
+    manday.render.Scene { view, boost: 0, palette: .Ember, w: 120, h: 80 }
+}
+
+fn home() -> manday.render.Scene { scene(manday.viewport.home()) }
+
+fn paint(s: manday.render.Scene) -> manday.render.Picture needs { std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
+    let ticket = manday.session.Ticket { gen: 1, stage: .Full, purpose: .Ahead }
+    let out = manday.render.render(manday.render.Job { ticket, scene: s }, std.sync.Atomic.new(1u64))
+    out.picture
+}
+
+test "a stored picture comes back as if it had just been rendered" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let st = manday.store.Store.new(1_000_000)
+        let next = scene(manday.viewport.home().zoom_at(0.2, 0.1, 0.5))
+        st.present(paint(home()), [])
+        st.keep(paint(next), [])
+        assert !st.recall(scene(manday.viewport.home().pan(0.1, 0.0)), [])
+        assert st.recall(next, [])
+        assert st.shown is .Some(p) && p.scene == next && p.px == paint(next).px
+        // What it replaced is kept in turn.
+        assert st.has(home()) && !st.has(next)
+    }
+}
+
+test "over budget, unplanned pictures go before planned ones" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let a = home()
+        let b = scene(manday.viewport.home().pan(1.0, 0.0))
+        let c = scene(manday.viewport.home().pan(2.0, 0.0))
+        let st = manday.store.Store.new(a.bytes() * 2)
+        assert st.room(a) == 2
+        st.keep(paint(a), [a, c])
+        st.keep(paint(b), [a, c])
+        st.keep(paint(c), [a, c])
+        assert st.has(a) && st.has(c) && !st.has(b)
+    }
+}
+
+test "coarse pictures are never stored" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let ticket = manday.session.Ticket { gen: 1, stage: .Half, purpose: .Show }
+        let out = manday.render.render(manday.render.Job { ticket, scene: home() }, std.sync.Atomic.new(1u64))
+        let st = manday.store.Store.new(1_000_000)
+        st.keep(out.picture, [])
+        assert !st.has(home())
+    }
+}
+
+/// Dragging by whole pixels while the eight screens around are stored: the guess is exact, with
+/// no blank edge, wherever the edge falls.
+test "a drag over stored neighbours has no gaps" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        // Pixels are 1/32 apart, and moves in fives of them are exact in binary.
+        let view = manday.viewport.View { cx: manday.viewport.Coord(-0.5), cy: 0.0, span: manday.viewport.Span(2.5) }
+        let now = scene(view)
+        let st = manday.store.Store.new(1_000_000)
+        st.present(paint(now), [])
+        for s in manday.ahead.plan(now, .None) { st.keep(paint(s), []) }
+        for (dx, dy) in [(30.0f64, 0.0f64), (-30.0f64, 20.0f64), (55.0f64, -35.0f64), (0.0f64, 40.0f64)] {
+            let moved = scene(view.pan(dx / 80.0, dy / 80.0))
+            let guess = st.guess(moved)
+            let truth = paint(moved).px
+            let wrong: u64 = 0
+            for i in 0u64..9600u64 {
+                if guess[i * 4] != truth[i * 4] || guess[i * 4 + 1] != truth[i * 4 + 1] { wrong += 1 }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "the plan holds eight screens and five zooms each way, once each" {
+    let climb = manday.viewport.Climb.start(manday.viewport.home(), 0.3, -0.2)
+    let deep = scene(climb.step(8).view())
+    let plan = manday.ahead.plan(deep, .Some(climb.step(8)))
+    assert plan.len() == 18
+    for i in 0..plan.len() {
+        assert plan[i] != deep
+        for j in 0..i { assert plan[i] != plan[j] }
+    }
+}
