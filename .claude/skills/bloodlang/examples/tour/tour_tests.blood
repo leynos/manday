@@ -1,0 +1,141 @@
+/// A tour of Blood v0.0.22. Every test here passes `blood test` on the 0.0.22
+/// linux-x86_64 release. Run it from this folder: `blood test`.
+namespace tour
+
+pub struct Line { sku: str, qty: u64 = 1 }
+@derive(Copy, Eq, Show) pub enum Status { Open, Paid { at: u64 } }
+pub fn Line.total(l: Line) -> u64 { l.qty * 3 }
+
+type Month = u8 where self >= 1 && self <= 12
+fn quarter(m: Month) -> str {
+    match m {
+        1 | 2 | 3 => "Q1"
+        4 | 5 | 6 => "Q2"
+        7 | 8 | 9 => "Q3"
+        10 | 11 | 12 => "Q4"
+    }
+}
+
+@derive(Copy, Show) pub enum ParseError { Empty, TooBig { n: u64 } }
+
+fn parse_qty(s: str) -> u64 fails { ParseError } {
+    if s.is_empty() { fail .Empty }
+    let n = std.num.parse_u64(s) ?? 0
+    if n > 100 { fail .TooBig { n } }
+    n
+}
+
+fn longer(a: str, b: str) -> view str { if a.len() >= b.len() { a } else { b } }
+
+fn bump(mut n: u64) { n += 1 }
+fn consume(move v: Vec<u64>) -> u64 { v.len() }
+
+fn page_size() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("page_size.txt") ?? ""
+    std.num.parse_u64(text.trim()) ?? 25
+}
+
+pub service Greeter default Greeter.Plain { fn greet(name: str) -> str; }
+pub layer Greeter.Plain: Greeter { fn greet(name: str) -> str { "hi $name" } }
+pub layer Greeter.Loud: Greeter { fn greet(name: str) -> str { "HI $name" } }
+fn welcome(name: str) -> str needs { Greeter } { Greeter.greet(name) }
+
+fn sum_to(n: u64) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i > n { break acc }
+        continue(i + 1, acc + i)
+    }
+}
+
+fn halve(n: u64) -> u64 requires n % 2 == 0 ensures { r => r * 2 == n } { n / 2 }
+
+test "basics" {
+    let l = Line { sku: "a" }
+    assert l.total() == 3
+    let s: Status = .Paid(7)
+    assert s is .Paid(at) && at == 7
+    assert "$s" != ""
+    let name = "Ada"
+    let count: u64 = 3
+    assert "hi $name (${count + 1})" == "hi Ada (4)"
+    let xs: Vec<u64> = [1, 2, 3]
+    let doubled = [x * 2 for x in xs if x > 1]
+    assert doubled.len() == 2 && doubled[0] == 4
+    assert xs.filter { x => x > 1 }.len() == 2
+    let n = 1
+    bump(mut n)
+    assert n == 2
+    assert consume(move xs) == 3
+    assert sum_to(4) == 10
+    assert halve(8) == 4
+    assert quarter(5) == "Q2"
+    assert Month.check(13) is .None
+    assert longer("ab", "c") == "ab"
+}
+
+test "failures" {
+    assert parse_qty("5")? == 5
+    let got = try { parse_qty("500")? } catch { ParseError.TooBig { n } => n, ParseError.Empty => 0 }
+    assert got == 500
+    assert (parse_qty("") ?? 9) == 9
+    let r = try parse_qty("")
+    assert r is .Err(_)
+    let o: Option<u64> = .None
+    assert (o ?? 4) == 4
+    let v: Vec<u64> = [1]
+    assert (v.get_cloned(3) ?? 0) == 0
+    assert v.get_view(0) is .Some(_)
+}
+
+test "services" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("page_size.txt", "50\n")?
+        assert page_size() == 50
+    }
+    provide { Greeter.Loud } { assert welcome("bo") == "HI bo" }
+    provide { std.sys.Clock.Fixed } { assert std.sys.Clock.now() == 0 }
+}
+
+test "numbers" {
+    let i: i64 = -4
+    assert i.to_u64() == 18446744073709551612
+    assert std.num.max(i, 0).to_u64() == 0
+    let c: u8 = 'a'
+    assert c == 97
+    let t: (u64, str) = (1, "x")
+    assert t.0 == 1
+}
+
+test "prop" (seed: u64, mut random: std.Tape) {
+    let rows = random.pick(1000)
+    assert (rows + 24) / 25 * 25 >= rows
+}
+
+pub service Kv { fn get(k: str) -> u64; fn put(k: str) -> u64; }
+pub layer Kv.Zero: Kv { fn get(k: str) -> u64 { 0 } fn put(k: str) -> u64 { 1 } }
+pub layer Kv.Plus: Kv needs { Kv } { fn get(k: str) -> u64 { Kv.get(k) + 10 } .. }
+
+@derive(std.Json, Eq, Show)
+struct User { id: i64, name: str }
+
+fn find(xs: Vec<u64>, want: u64) -> u64 {
+    for x in xs { if x == want { return 1 } } else { 0 }
+}
+
+test "more" {
+    provide { Kv.Zero, Kv.Plus } { assert Kv.get("a") == 10 && Kv.put("a") == 1 }
+    let u = std.json.decode<User>(std.json.encode(User { id: 1, name: "Ada" }))?
+    assert u.name == "Ada"
+    assert find([1, 2], 2) == 1 && find([1], 5) == 0
+    let o: Option<str> = .Some("x")
+    let n = match move o { .Some(s) => s.len(), .None => 0 }
+    assert n == 1
+    let f: u64 = 6
+    assert f & 3 == 2
+    let s = "ab"
+    s.push("c")
+    assert s == "abc"
+    let v: Vec<u64> = [3, 1, 2]
+    v.sort()
+    assert std.Vec.take(mut v, 0)? == 1
+}
