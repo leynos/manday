@@ -110,6 +110,6 @@ pub fn explore() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, ma
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     let code = provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.Clock.Live, manday.kernel.Kernel.Simd } { explore() }
-    if code == 2 { std.sys.Stdio.eprintln("manday: could not open a window (see README: Linux requirements)") }
+    if code == 2 { std.sys.Stdio.eprintln("manday: could not open a window (see docs/users-guide.md: Troubleshooting)") }
     code
 }

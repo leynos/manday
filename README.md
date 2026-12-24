@@ -1,86 +1,101 @@
-# Manday
+# Manday!!!!111ONEONE
 
-A Mandelbrot set explorer in [Blood](https://github.com/anomalyco/blood) 0.0.22, drawn in a native
-window. It iterates eight pixels at a time with AVX2, spreads rows over every core, and answers
-input before the renderer has caught up.
+*A Mandelbrot explorer that shows you the next view before you ask for it.*
 
-## Run it
+Manday is a native desktop Mandelbrot zoomer written in
+[Blood](https://github.com/anomalyco/blood), a young systems language with
+typed effects and refinement types. It answers every scroll and drag at once,
+then lets the arithmetic catch up.
 
-You need Blood 0.0.22 on `PATH`, Clang 16 or later, and on Fedora these headers:
+![The Manday window, five times closer than the home view, with its status
+panel and cross pointer](docs/images/explorer.png)
 
-```sh
+______________________________________________________________________
+
+## Why Manday?
+
+Fractal zoomers tend to make you wait: scroll, stare at a blur, scroll again.
+Manday would rather guess.
+
+- **It never blocks on the renderer**: each input is answered with a
+  reprojection of the pictures it already has, and the exact frame follows.
+- **It works ahead**: while you admire the view, it quietly renders the screens
+  around you and the zooms under your pointer, ready to swap in.
+- **It guesses honestly**: the protocol that decides which pixels count as real
+  is model-checked, so a stale or half-finished frame is never passed off as
+  the truth.
+
+It is also a worked example of a real program in Blood, if you are curious
+about the language.
+
+______________________________________________________________________
+
+## Quick start
+
+### Installation
+
+Manday runs on x86-64 Linux with AVX2. You need Clang 16 or later, Git, Make,
+curl, unzip, and Blood 0.0.22:
+
+```bash
+blood=https://raw.githubusercontent.com/anomalyco/blood/v0.0.22
+curl -fsSL "$blood/tools/install/install.sh" | sh -s -- --version 0.0.22
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+On Fedora, add the headers that the window needs:
+
+```bash
 sudo dnf install wayland-devel fontconfig-devel freetype-devel harfbuzz-devel
+```
+
+### Basic usage
+
+```bash
+git clone https://github.com/leynos/manday.git
+cd manday
 make run
 ```
 
-The first build downloads wgpu-native, which Blood's window host links against, into `.deps/`.
-[docs/system-packages.md](docs/system-packages.md) records what was installed on the development
-machine.
+The first build fetches a few pinned dependencies into the checkout. Then
+scroll to zoom, drag to move, and press `Esc` when you have had enough
+infinity.
 
-| Input | Action |
-| --- | --- |
-| Wheel, `+`, `-` | Zoom on the pointer, one Fibonacci step at a time: 2, 3, 5, 8, 13 times and so on |
-| Drag, arrow keys | Move |
-| `Shift` + arrow keys | Move to the next screen |
-| Double-click | Zoom in by three steps |
-| `[`, `]` | Halve or double the iteration limit |
-| `P` | Next palette |
-| `R` | Reset the view |
-| `H` | Hide or show the panel |
-| `Esc` | Quit |
+______________________________________________________________________
 
-## How it works
+## Features
 
-Every input opens a new *generation* and gets an immediate answer: the last real picture,
-reprojected into the new view. A worker then renders the real one speculatively, and its result is
-committed only if its generation is still current. Work that has been overtaken stops within a row
-and is thrown away. If a full frame should take longer than 50 ms, coarser stages (1/8, 1/4 and
-1/2 resolution) fill in first.
+- Eight pixels at a time with AVX2, spread over every core
+- Optimistic frames, refined to full quality as they arrive
+- Zoom steps that follow the Fibonacci numbers, up to about 10¹² times
+- Eight neighbouring screens and ten zooms rendered ahead of input
+- Three palettes and an adjustable iteration limit
+- Property tests, a model-checked protocol, refinement types and typed effects
 
-Once the view is sharp, the worker renders ahead of input: the eight adjacent screens, and, when the
-pointer has rested for about 100 ms, five zoom steps in and five out on that point. If the next
-input asks for one of these, the finished picture is swapped in without rendering anything. A drag
-is pieced together from the neighbouring screens, so no blank edge shows. Any input that changes the
-view stops this work within a row. Up to 512 MiB of finished pictures are kept; the panel's `ahead`
-figure counts those ready and planned.
+______________________________________________________________________
 
-The cross on the pointer is drawn in the window. Blood's Linux window host offers no cross-shaped
-cursor and cannot hide the system one, so the arrow stays visible with it.
+## Learn more
 
-| File | Holds |
-| --- | --- |
-| `app/src/viewport.blood` | View arithmetic over refinement types |
-| `app/src/kernel.blood` | The escape-time iteration, as a `Kernel` service with a SIMD layer |
-| `app/src/session.blood` | The optimistic protocol, without pixels, threads or clocks |
-| `app/src/render.blood` | Parallel rendering and reprojection |
-| `app/src/ahead.blood` | Which views to render ahead of input |
-| `app/src/store.blood` | Finished pictures, and guesses pieced together from them |
-| `app/src/app.blood` | Input handling and drawing |
-| `app/src/main.blood` | The loop between the window and the worker |
+- [Users' Guide](docs/users-guide.md) — controls, the status panel and
+  troubleshooting
+- [Architecture](docs/architecture.md) — how the optimist and the pedant work
+  together, with diagrams
+- [Testing and verification](docs/testing-and-verification.md) — what is
+  proved, what is tested, and what is neither
+- [Developers' Guide](docs/developers-guide.md) — building, checks and
+  contributing
+- [System packages](docs/system-packages.md) — what was installed on the
+  development machine
 
-**Refinement types** bound the zoom, zoom step, centre, window size, iteration limit and sample step. Zoom
-stops at a visible height of 2e-12, close to where `f64` can no longer tell neighbouring pixels
-apart.
+______________________________________________________________________
 
-**Effects** name what each part touches. Rendering `needs { Tasks, Clock, Kernel }`; `main` supplies
-the thread pool, real clock and SIMD kernel, while tests swap in deterministic tasks, a fixed clock
-and the scalar kernel.
+## Licence
 
-## Verification
+ISC — see [LICENSE](LICENSE) for details.
 
-```sh
-make check lint test
-```
+______________________________________________________________________
 
-- **Property tests** check, among other things, that the SIMD kernel matches the scalar one bit for
-  bit, that zooming keeps the point under the pointer still, and that no input, NaN included, can
-  push a view outside its refinements.
-- **Model checking** explores every state of the protocol for up to three inputs at any moment. It
-  proves that the window never presents stale, half-finished or speculative pixels as real, that no
-  half-finished picture is ever stored, and that the picture becomes sharp, and stays so, once
-  input stops.
-- **Conformance** drives the real `Session` along every edge of that model.
-- **Mutants** confirm that the checker notices when the protocol's rules are removed.
+## Contributing
 
-The model covers `Session` and an abstract worker. The threads, channels and window host themselves
-are exercised by tests, not proved.
+Contributions are welcome! The [Developers' Guide](docs/developers-guide.md)
+lists the checks to run first and the conventions to follow.
