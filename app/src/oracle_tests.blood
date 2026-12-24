@@ -1,0 +1,37 @@
+/// The reference kernel: one pixel at a time, written for clarity. Tests provide it in place of the
+/// SIMD layer.
+namespace manday.oracle.tests
+
+pub layer Scalar: manday.kernel.Kernel {
+    fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> manday.kernel.Block { block_scalar(x, y, limit) }
+}
+
+/// The iteration count of `cr + ci*i`, and `|z|^2` where it stopped.
+pub fn pixel_scalar(cr: f64, ci: f64, limit: manday.viewport.Limit) -> (f64, f64) {
+    let top: u32 = limit
+    let cap = top.to_f64()
+    if manday.kernel.in_main_bulbs(cr, ci) { return (cap, 0.0) }
+    let zr: f64 = 0.0
+    let zi: f64 = 0.0
+    let n: f64 = 0.0
+    while n < cap {
+        let zr2 = zr * zr
+        let zi2 = zi * zi
+        if !(zr2 + zi2 <= manday.kernel.BAILOUT) { break }
+        let cross = zr * zi
+        zr = zr2 - zi2 + cr
+        zi = cross + cross + ci
+        n += 1.0
+    }
+    (n, zr * zr + zi * zi)
+}
+
+pub fn block_scalar(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> manday.kernel.Block {
+    let out = manday.kernel.Block { n: [0.0; 8], mag: [0.0; 8] }
+    for i in 0..manday.kernel.LANES {
+        let (n, mag) = pixel_scalar(x[i], y, limit)
+        out.n[i] = n
+        out.mag[i] = mag
+    }
+    out
+}

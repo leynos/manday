@@ -1,0 +1,58 @@
+namespace manday.app.tests
+
+fn started() -> manday.app.State {
+    let s = manday.app.State.new(1200.0, 800.0)
+    s.moved = false
+    s
+}
+
+fn send(mut s: manday.app.State, move msg: manday.app.Msg) {
+    let cmds = ui.Cmds.new<manday.app.Msg>()
+    manday.app.update(mut s, move msg, mut cmds)
+}
+
+test "scrolling up over a point zooms in on it" {
+    let s = started()
+    let before = s.view
+    send(mut s, .Wheel { x: 900.0, y: 200.0, dy: -100.0 })
+    assert s.moved
+    assert s.view.height() < before.height()
+    assert s.view.re() > before.re() && s.view.im() < before.im()
+}
+
+test "the picture follows the pointer while dragging and not after" {
+    let s = started()
+    let x0 = s.view.re()
+    send(mut s, .Drag { x: 50.0, y: 0.0 })
+    assert !s.moved
+    send(mut s, .Press { x: 100.0, y: 100.0, clicks: 1 })
+    send(mut s, .Drag { x: 180.0, y: 100.0 })
+    assert s.view.re() < x0
+    let held = s.view
+    send(mut s, .Release)
+    send(mut s, .Drag { x: 400.0, y: 100.0 })
+    assert s.view == held
+}
+
+test "messages that change nothing cost no render" {
+    let s = started()
+    send(mut s, .Home)
+    send(mut s, .Help)
+    send(mut s, .Poll)
+    send(mut s, .Resize(ui.WindowInfo { w: 1200.0, h: 800.0, scale: 1.0, focused: true }))
+    assert !s.moved
+    send(mut s, .Resize(ui.WindowInfo { w: 1200.0, h: 800.0, scale: 2.0, focused: true }))
+    assert s.moved
+    let w: u64 = s.w
+    assert w == 2400
+}
+
+test "fast frames skip the coarse stages" {
+    let s = started()
+    assert manday.session.first_stage(s.full_cost()) == .Eighth
+    s.cost_ns = 10_000_000
+    s.cost_px = 1200 * 800
+    assert manday.session.first_stage(s.full_cost()) == .Full
+    s.cost_ns = 100_000_000
+    assert manday.session.first_stage(s.full_cost()) == .Half
+}

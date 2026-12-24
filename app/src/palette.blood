@@ -1,0 +1,46 @@
+/// Smooth escape counts to colours.
+namespace manday.palette
+
+@derive(Copy, Eq, Show)
+pub enum Palette { Ember, Glacier, Ink }
+
+pub fn Palette.next(p: Palette) -> Palette {
+    match p { .Ember => .Glacier, .Glacier => .Ink, .Ink => .Ember }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+/// Entries in a colour table: a power of two, so that wrapping is a mask.
+pub const SIZE: u64 = 1024
+
+/// Pixels inside the set.
+pub const INSIDE: Rgb = Rgb { r: 6, g: 7, b: 12 }
+
+priv fn wave(t: f64, bias: f64, amp: f64, freq: f64, phase: f64) -> u8 {
+    let x = bias + amp * std.f64.cos(6.283185307179586 * (freq * t + phase))
+    (std.f64.max(std.f64.min(x, 1.0), 0.0) * 255.0 + 0.5).to_u8()
+}
+
+/// The cyclic table for `p`. Every frequency is whole, so the last entry runs into the first.
+pub fn Palette.table(p: Palette) -> Vec<Rgb> {
+    let out = Vec.with_capacity<Rgb>(SIZE)
+    for i in 0..SIZE {
+        let t = i.to_f64() / SIZE.to_f64()
+        out.push(match p {
+            .Ember => Rgb { r: wave(t, 0.55, 0.45, 1.0, 0.45), g: wave(t, 0.40, 0.38, 1.0, 0.55), b: wave(t, 0.32, 0.30, 1.0, 0.75) }
+            .Glacier => Rgb { r: wave(t, 0.38, 0.38, 1.0, 0.55), g: wave(t, 0.48, 0.42, 1.0, 0.47), b: wave(t, 0.60, 0.38, 1.0, 0.38) }
+            .Ink => Rgb { r: wave(t, 0.52, 0.44, 2.0, 0.5), g: wave(t, 0.51, 0.44, 2.0, 0.5), b: wave(t, 0.49, 0.42, 2.0, 0.5) }
+        })
+    }
+    out
+}
+
+/// The table index for a pixel that escaped after `n` iterations at `|z|^2 = mag`. The square
+/// root spreads low counts out and packs high ones, which keeps deep views legible.
+@inline
+pub fn shade(n: f64, mag: f64) -> u64 {
+    let smooth = n + 1.0 - std.f64.log2(0.5 * std.f64.log2(std.f64.max(mag, 4.0)))
+    let t = std.f64.sqrt(std.f64.max(smooth, 0.0)) * 72.0
+    t.to_u64() & (SIZE - 1)
+}

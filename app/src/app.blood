@@ -1,0 +1,209 @@
+/// The window: input to view changes, and what is drawn. Nothing here renders or waits.
+namespace manday.app
+
+@derive(Copy)
+pub enum Msg {
+    Resize { info: ui.WindowInfo }
+    Press { x: f64, y: f64, clicks: u32 }
+    Drag { x: f64, y: f64 }
+    Release
+    Wheel { x: f64, y: f64, dy: f64 }
+    Zoom { factor: f64 }
+    Pan { du: f64, dv: f64 }
+    Detail { by: i32 }
+    Recolour
+    Home
+    Help
+    Quit
+    Poll
+}
+
+pub struct State {
+    pub view: manday.viewport.View
+    pub session: manday.session.Session
+    pub palette: manday.palette.Palette
+    pub boost: i32
+    /// Window size in points, and in pixels.
+    pub pt_w: f64
+    pub pt_h: f64
+    pub w: manday.viewport.Dim
+    pub h: manday.viewport.Dim
+    pub image: ui.ImageId
+    /// Set by input that changes the picture; the main loop answers with a new generation.
+    pub moved: bool
+    pub grip: Option<(f64, f64)>
+    pub help: bool
+    /// Cost of the last committed render, and how many samples it took.
+    pub cost_ns: u64
+    pub cost_px: u64
+}
+
+pub fn State.new(w: f64, h: f64) -> State {
+    State {
+        view: manday.viewport.home()
+        session: manday.session.Session.new(.Eighth)
+        palette: .Ember
+        boost: 0
+        pt_w: w
+        pt_h: h
+        w: manday.viewport.dim_near(w.to_u64())
+        h: manday.viewport.dim_near(h.to_u64())
+        image: ui.ImageId.none()
+        moved: true
+        grip: .None
+        help: true
+        cost_ns: 0
+        cost_px: 0
+    }
+}
+
+/// What a full-resolution frame should cost, judged by the last committed one. Before any frame
+/// has landed the answer is "slow", which starts from the coarsest stage.
+pub fn State.full_cost(s: State) -> u64 {
+    if s.cost_px == 0 { return std.u64.MAX }
+    let w: u64 = s.w
+    let h: u64 = s.h
+    (s.cost_ns.to_f64() * (w * h).to_f64() / s.cost_px.to_f64()).to_u64()
+}
+
+/// Pointer position as an offset from the centre, in window heights.
+priv fn State.offset(s: State, x: f64, y: f64) -> (f64, f64) {
+    ((x - s.pt_w * 0.5) / s.pt_h, (y - s.pt_h * 0.5) / s.pt_h)
+}
+
+priv fn State.look(mut s: State, view: manday.viewport.View) {
+    if view != s.view {
+        s.view = view
+        s.moved = true
+    }
+}
+
+/// Applies one message. Pure: effects go through `cmds`, pixels through `moved`.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Resize { info } => {
+            if info.w < 1.0 || info.h < 1.0 { return }
+            let scale = if info.scale > 0.0 { info.scale.to_f64() } else { 1.0 }
+            let w = manday.viewport.dim_near((info.w.to_f64() * scale + 0.5).to_u64())
+            let h = manday.viewport.dim_near((info.h.to_f64() * scale + 0.5).to_u64())
+            s.pt_w = info.w.to_f64()
+            s.pt_h = info.h.to_f64()
+            if w != s.w || h != s.h {
+                s.w = w
+                s.h = h
+                s.moved = true
+            }
+        }
+        .Press { x, y, clicks } => {
+            s.grip = .Some((x, y))
+            if clicks == 2 {
+                let (u, v) = s.offset(x, y)
+                s.look(s.view.zoom_at(u, v, 0.25))
+            }
+        }
+        .Drag { x, y } => {
+            if s.grip is .Some(from) {
+                s.look(s.view.pan((from.0 - x) / s.pt_h, (from.1 - y) / s.pt_h))
+                s.grip = .Some((x, y))
+            }
+        }
+        .Release => s.grip = .None
+        .Wheel { x, y, dy } => {
+            let (u, v) = s.offset(x, y)
+            let turn = std.f64.clamp(dy, -240.0, 240.0)
+            s.look(s.view.zoom_at(u, v, std.f64.exp(turn * 0.004)))
+        }
+        .Zoom { factor } => s.look(s.view.zoom_at(0.0, 0.0, factor))
+        .Pan { du, dv } => s.look(s.view.pan(du, dv))
+        .Detail { by } => {
+            let next = std.num.clamp(s.boost + by, -4, 8)
+            if next != s.boost {
+                s.boost = next
+                s.moved = true
+            }
+        }
+        .Recolour => {
+            s.palette = s.palette.next()
+            s.moved = true
+        }
+        .Home => s.look(manday.viewport.home())
+        .Help => s.help = !s.help
+        .Quit => cmds.quit()
+        .Poll => {}
+    }
+}
+
+/// Maps raw input on the picture to messages.
+pub fn react(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Press { x, y, clicks })
+        .Move => .Send(.Drag { x, y })
+        .Up { .. } => .Send(.Release)
+        .Cancel => .Send(.Release)
+        .Wheel { dy, .. } => .Send(.Wheel { x, y, dy: dy.to_f64() })
+        _ => .Pass
+    }
+}
+
+pub fn status(s: State) -> str {
+    let top: u32 = s.view.limit(s.boost)
+    let quality = match s.session.shown() {
+        .Guess(_) => "guess"
+        .Real(stage) => match stage { .Eighth => "1/8", .Quarter => "1/4", .Half => "1/2", .Full => "full" }
+    }
+    let zoom = s.view.magnification()
+    let times = if zoom < 10000.0 { std.text.fmt_f64_fixed(zoom, 1) } else { std.text.fmt_f64_sci(zoom, 2) }
+    let ms = std.text.fmt_f64_fixed(s.cost_ns.to_f64() / 1000000.0, 1)
+    "${times}x   ${top} iterations   ${quality}   ${ms} ms"
+}
+
+pub fn place(view: manday.viewport.View) -> str {
+    let re = std.text.fmt_f64_fixed(view.cx, 15)
+    let im = std.text.fmt_f64_fixed(view.cy, 15)
+    "${re}, ${im}"
+}
+
+priv fn key(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let full = ui.Box { w: .Fill, h: .Fill }
+    v.stack("root", full) { mut v =>
+        v.image("picture", ui.Size { w: s.pt_w.to_f32(), h: s.pt_h.to_f32() }, s.image)
+        v.on_input({ move e => react(move e) })
+        if s.help {
+            v.col("inset", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(14.0) }) { mut v =>
+                let panel = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(10, 12, 18, 0.78))
+                    radius: 8.0
+                    pad: ui.Insets.xy(14.0, 11.0)
+                })
+                let strong = v.style(ui.Style { color: .Some(ui.Color.srgb(240, 242, 246, 1.0)), font: ui.Font { size_pt: 14.0 } })
+                let soft = v.style(ui.Style { color: .Some(ui.Color.srgb(176, 184, 198, 1.0)), font: ui.Font { size_pt: 12.0 } })
+                v.col("panel", ui.Box { w: .Hug, h: .Hug, gap: 5.0, style: panel }) { mut v =>
+                    v.text("status", status(s), strong)
+                    v.text("place", place(s.view), soft)
+                    v.text("help1", "wheel or + -  zoom    drag or arrows  move    double-click  dive", soft)
+                    v.text("help2", "[ ]  detail    P  palette    R  reset    H  hide    Esc  quit", soft)
+                }
+            }
+        }
+    }
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(key('+'), none, .Zoom(0.8))
+    v.key(key('+'), shift, .Zoom(0.8))
+    v.key(key('='), none, .Zoom(0.8))
+    v.key(key('-'), none, .Zoom(1.25))
+    v.key(.Left, none, .Pan { du: -0.1, dv: 0.0 })
+    v.key(.Right, none, .Pan { du: 0.1, dv: 0.0 })
+    v.key(.Up, none, .Pan { du: 0.0, dv: -0.1 })
+    v.key(.Down, none, .Pan { du: 0.0, dv: 0.1 })
+    v.key(key('['), none, .Detail(-1))
+    v.key(key(']'), none, .Detail(1))
+    v.key(key('p'), none, .Recolour)
+    v.key(key('r'), none, .Home)
+    v.key(key('h'), none, .Help)
+    v.key(.Escape, none, .Quit)
+}

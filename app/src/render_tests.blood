@@ -1,0 +1,75 @@
+namespace manday.render.tests
+
+fn job(stage: manday.session.Stage, w: manday.viewport.Dim, h: manday.viewport.Dim) -> manday.render.Job {
+    manday.render.Job {
+        ticket: manday.session.Ticket { gen: 1, stage }
+        view: manday.viewport.home()
+        limit: 200
+        palette: .Ember
+        w
+        h
+    }
+}
+
+test "parallel SIMD and serial scalar paint the same picture" {
+    provide { std.sys.Clock.Fixed } {
+        // A width that is not a multiple of eight exercises the partial block.
+        let j = job(.Full, 203, 97)
+        let live = std.sync.Atomic.new(1u64)
+        let fast = provide { std.tasks.PoolTasks, manday.kernel.Kernel.Simd } { manday.render.render(j, live) }
+        let slow = provide { std.tasks.Tasks.Deterministic, manday.oracle.tests.Scalar } { manday.render.render(j, live) }
+        assert fast.complete && slow.complete
+        assert fast.picture.px.len() == 203 * 97 * 4
+        assert fast.picture.px == slow.picture.px
+    }
+}
+
+test "a stale job stops and says so" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let live = std.sync.Atomic.new(2u64)
+        let out = manday.render.render(job(.Full, 64, 64), live)
+        assert !out.complete
+        for b in out.picture.px { assert b == 0 }
+    }
+}
+
+test "each stage samples the whole window" {
+    verify.property(seed: 31, trials: 500) { mut t =>
+        let side = manday.viewport.dim_near(1 + t.pick(8192))
+        let n: u64 = side
+        let ok = true
+        for stage in [manday.session.Stage.Eighth, manday.session.Stage.Quarter, manday.session.Stage.Half, manday.session.Stage.Full] {
+            let step: u64 = stage.step()
+            let got: u64 = manday.render.samples(side, stage.step())
+            if got * step < n || (got - 1) * step >= n { ok = false }
+        }
+        ok
+    }
+}
+
+test "guessing an unmoved view changes nothing" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let live = std.sync.Atomic.new(1u64)
+        let out = manday.render.render(job(.Full, 160, 90), live)
+        let again = manday.render.guess(out.picture, manday.viewport.home(), 160, 90)
+        assert again.px == out.picture.px
+    }
+}
+
+/// The guess is a claim about where old pixels land. A pan by whole pixels has an exact answer.
+test "a panned guess is the old picture shifted" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, manday.kernel.Kernel.Simd } {
+        let live = std.sync.Atomic.new(1u64)
+        let out = manday.render.render(job(.Full, 160, 90), live)
+        let by = 1 + seed * 7
+        let view = manday.viewport.home().pan(by.to_f64() / 90.0, 0.0)
+        let moved = manday.render.guess(out.picture, view, 160, 90)
+        for y in 0..90 {
+            for x in 0..(159 - by) {
+                let to = (y * 160 + x) * 4
+                let from = (y * 160 + x + by) * 4
+                assert moved.px[to] == out.picture.px[from]
+            }
+        }
+    }
+}

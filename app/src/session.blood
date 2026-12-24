@@ -1,0 +1,88 @@
+/// The optimistic rendering protocol, free of pixels, threads and clocks.
+///
+/// Input never waits for the renderer. Each input opens a new generation and the window shows a
+/// guess (the last real frame, reprojected). Workers render speculatively under a `Ticket`, and
+/// `settle` commits a result only if its generation is still current. `session_model_tests.blood`
+/// model-checks this code.
+namespace manday.session
+
+/// Sample spacing, coarse to fine.
+@derive(Copy, Eq, Show, Hash)
+pub enum Stage { Eighth, Quarter, Half, Full }
+
+/// Window pixels per sample.
+pub type Step = u64 where self == 1 || self == 2 || self == 4 || self == 8
+
+pub fn Stage.step(s: Stage) -> Step {
+    match s { .Eighth => 8, .Quarter => 4, .Half => 2, .Full => 1 }
+}
+
+pub fn Stage.finer(s: Stage) -> Option<Stage> {
+    match s { .Eighth => .Some(.Quarter), .Quarter => .Some(.Half), .Half => .Some(.Full), .Full => .None }
+}
+
+/// Permission to render one stage of one generation.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub gen: u64, pub stage: Stage }
+
+/// What the window shows: a guess, with the stage that should replace it, or real samples.
+@derive(Copy, Eq, Show)
+pub enum Shown { Guess { first: Stage }, Real { stage: Stage } }
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Commit, Discard }
+
+@derive(Copy)
+pub struct Session {
+    priv gen: u64
+    priv flight: Option<Ticket>
+    priv shown: Shown
+}
+
+pub fn Session.new(first: Stage) -> Session {
+    Session { gen: 1, flight: .None, shown: .Guess(first) }
+}
+
+pub fn Session.generation(s: Session) -> u64 { s.gen }
+pub fn Session.shown(s: Session) -> Shown { s.shown }
+
+/// The view changed: everything rendered so far is out of date. `first` is the coarsest stage
+/// worth showing.
+pub fn Session.invalidate(mut s: Session, first: Stage) {
+    s.gen += 1
+    s.shown = .Guess(first)
+}
+
+priv fn wanted(shown: Shown) -> Option<Stage> {
+    match shown { .Guess(first) => .Some(first), .Real(stage) => stage.finer() }
+}
+
+/// Whether nothing is left to render or to wait for.
+pub fn Session.idle(s: Session) -> bool { s.flight is .None && wanted(s.shown) is .None }
+
+/// Hands out the next piece of work, one ticket at a time.
+pub fn Session.issue(mut s: Session) -> Option<Ticket> {
+    if s.flight is .Some(_) { return .None }
+    let .Some(stage) = wanted(s.shown) else { return .None }
+    let t = Ticket { gen: s.gen, stage }
+    s.flight = .Some(t)
+    .Some(t)
+}
+
+/// Takes a worker's result back. `complete` is false when the worker abandoned rows.
+pub fn Session.settle(mut s: Session, t: Ticket, complete: bool) -> Verdict {
+    if s.flight != .Some(t) { return .Discard }
+    s.flight = .None
+    if !complete || t.gen != s.gen { return .Discard }
+    s.shown = .Real(t.stage)
+    .Commit
+}
+
+/// The coarsest stage worth showing over a guess, given what a full frame should cost: when it
+/// arrives within a few display frames, coarser stages would only flicker.
+pub fn first_stage(full_ns: u64) -> Stage {
+    if full_ns <= 50_000_000 { .Full }
+    else if full_ns <= 200_000_000 { .Half }
+    else if full_ns <= 800_000_000 { .Quarter }
+    else { .Eighth }
+}

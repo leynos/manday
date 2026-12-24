@@ -1,0 +1,5 @@
+#!/bin/sh
+# Clang with this checkout's wgpu-native on its paths: the recipe from Blood's pkg/ui/README.md.
+# Blood clears CPATH when it compiles native packages, so the paths have to come from here.
+prefix="$(cd "$(dirname "$0")/.." && pwd)/.deps/wgpu"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

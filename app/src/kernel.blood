@@ -1,0 +1,105 @@
+/// The escape-time kernel as an effect. Code that iterates `needs { Kernel }`; `main` provides the
+/// SIMD layer. `oracle_tests.blood` has a scalar one, which agrees with it bit for bit.
+namespace manday.kernel
+
+/// Pixels per block: two AVX2 vectors, interleaved so that their latencies overlap.
+pub const LANES: u64 = 8
+
+/// Squared escape radius. Larger than the minimal 4 so that smooth colouring has no bands.
+pub const BAILOUT: f64 = 256.0
+
+/// Iterations before escape, and `|z|^2` at that point, for eight neighbouring pixels. A count
+/// equal to the limit means the pixel never escaped.
+@derive(Eq)
+pub struct Block { pub n: [f64; 8], pub mag: [f64; 8] }
+
+pub shareable service Kernel {
+    /// Iterates `z^2 + c` for `c = (x[i], y)`.
+    fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> Block;
+}
+
+pub layer Kernel.Simd: Kernel {
+    fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> Block { block_simd(x, y, limit) }
+}
+
+/// Whether `c` lies in the main cardioid or the period-2 disc, which never escape.
+@inline
+pub fn in_main_bulbs(cr: f64, ci: f64) -> bool {
+    let ci2 = ci * ci
+    let p = cr - 0.25
+    let q = p * p + ci2
+    let r = cr + 1.0
+    q * (q + p) <= 0.25 * ci2 || r * r + ci2 <= 0.0625
+}
+
+/// Eight pixels at once, stopping when none can change.
+pub fn block_simd(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> Block {
+    let top: u32 = limit
+    let cap = top.to_f64()
+    let zero = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let edge = std.simd.f64x4.splat(BAILOUT)
+    let ci = std.simd.f64x4.splat(y)
+    let cr_a = std.simd.f64x4.load_slice(x, 0)
+    let cr_b = std.simd.f64x4.load_slice(x, 4)
+
+    // Lanes known to be interior start with a full count and stay parked at z = 0.
+    let bulb_a = bulbs_simd(cr_a, y)
+    let bulb_b = bulbs_simd(cr_b, y)
+    let full = std.simd.f64x4.splat(cap)
+    let n_a = std.simd.f64x4.select(bulb_a, full, zero)
+    let n_b = std.simd.f64x4.select(bulb_b, full, zero)
+    let step_a = std.simd.f64x4.select(bulb_a, zero, one)
+    let step_b = std.simd.f64x4.select(bulb_b, zero, one)
+    let c_a = std.simd.f64x4.select(bulb_a, zero, cr_a)
+    let c_b = std.simd.f64x4.select(bulb_b, zero, cr_b)
+    let ci_a = std.simd.f64x4.select(bulb_a, zero, ci)
+    let ci_b = std.simd.f64x4.select(bulb_b, zero, ci)
+    let zr_a = zero
+    let zi_a = zero
+    let zr_b = zero
+    let zi_b = zero
+
+    let left = if std.simd.boolx4.all(bulb_a) && std.simd.boolx4.all(bulb_b) { 0u32 } else { top }
+    while left > 0 {
+        let r2_a = zr_a * zr_a
+        let i2_a = zi_a * zi_a
+        let r2_b = zr_b * zr_b
+        let i2_b = zi_b * zi_b
+        let live_a = r2_a + i2_a <= edge
+        let live_b = r2_b + i2_b <= edge
+        // A lane whose own count is still moving keeps the block going; parked lanes do not.
+        if escaped(live_a, bulb_a) && escaped(live_b, bulb_b) { break }
+        let cross_a = zr_a * zi_a
+        let cross_b = zr_b * zi_b
+        // An escaped lane keeps its z, so its magnitude survives and it stays escaped.
+        zr_a = std.simd.f64x4.select(live_a, r2_a - i2_a + c_a, zr_a)
+        zr_b = std.simd.f64x4.select(live_b, r2_b - i2_b + c_b, zr_b)
+        zi_a = std.simd.f64x4.select(live_a, cross_a + cross_a + ci_a, zi_a)
+        zi_b = std.simd.f64x4.select(live_b, cross_b + cross_b + ci_b, zi_b)
+        n_a = n_a + std.simd.f64x4.select(live_a, step_a, zero)
+        n_b = n_b + std.simd.f64x4.select(live_b, step_b, zero)
+        left -= 1
+    }
+
+    let out = Block { n: [0.0; 8], mag: [0.0; 8] }
+    std.simd.f64x4.store_slice(n_a, mut out.n, 0)
+    std.simd.f64x4.store_slice(n_b, mut out.n, 4)
+    std.simd.f64x4.store_slice(zr_a * zr_a + zi_a * zi_a, mut out.mag, 0)
+    std.simd.f64x4.store_slice(zr_b * zr_b + zi_b * zi_b, mut out.mag, 4)
+    out
+}
+
+/// Whether every lane has escaped or was interior from the start.
+@inline(always)
+priv fn escaped(live: simd<bool, 4>, bulb: simd<bool, 4>) -> bool {
+    std.simd.boolx4.bitmask(live) & (std.simd.boolx4.bitmask(bulb) ^ 15) == 0
+}
+
+@inline(always)
+priv fn bulbs_simd(cr: simd<f64, 4>, y: f64) -> simd<bool, 4> {
+    let m: [bool; 4] = [false; 4]
+    let c = std.simd.f64x4.to_array(cr)
+    for i in 0..4 { m[i] = in_main_bulbs(c[i], y) }
+    std.simd.boolx4.from_array(m)
+}

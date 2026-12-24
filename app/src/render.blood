@@ -1,0 +1,154 @@
+/// Pixels: speculative renders on every core, and the instant guess that covers for them.
+namespace manday.render
+
+/// One speculative piece of work: a ticket and everything needed to honour it.
+@derive(Copy)
+pub struct Job {
+    pub ticket: manday.session.Ticket
+    pub view: manday.viewport.View
+    pub limit: manday.viewport.Limit
+    pub palette: manday.palette.Palette
+    /// Window size in pixels.
+    pub w: manday.viewport.Dim
+    pub h: manday.viewport.Dim
+}
+
+/// An RGBA8 image of `view`, `w` by `h` samples, stretched over a window of any size with the
+/// same `aspect` (width over height).
+pub struct Picture {
+    pub view: manday.viewport.View
+    pub aspect: f64
+    pub w: manday.viewport.Dim
+    pub h: manday.viewport.Dim
+    pub px: Vec<u8>
+}
+
+/// A job's outcome. `complete` is false when the worker abandoned rows because a newer
+/// generation had started; such a picture must not be shown.
+pub struct Outcome {
+    pub ticket: manday.session.Ticket
+    pub picture: Picture
+    pub complete: bool
+    pub cost_ns: u64
+}
+
+/// Samples along a side of `n` window pixels at one sample per `step`.
+pub fn samples(n: manday.viewport.Dim, step: manday.session.Step) -> manday.viewport.Dim {
+    let side: u64 = n
+    let by: u64 = step
+    manday.viewport.dim_near((side + by - 1) / by)
+}
+
+priv fn put(mut row: [u8], x: u64, c: manday.palette.Rgb) {
+    let at = x * 4
+    row[at] = c.r
+    row[at + 1] = c.g
+    row[at + 2] = c.b
+    row[at + 3] = 255
+}
+
+/// Fills one row of samples, eight at a time. The last block may run past the edge; its surplus
+/// lanes are dropped.
+priv fn paint_row(x0: f64, dx: f64, y: f64, limit: manday.viewport.Limit, table: [manday.palette.Rgb], mut row: [u8])
+    needs { manday.kernel.Kernel } {
+    let w = row.len() / 4
+    let top: u32 = limit
+    let cap = top.to_f64()
+    let at: u64 = 0
+    while at < w {
+        let xs: [f64; 8] = [0.0; 8]
+        for i in 0..manday.kernel.LANES { xs[i] = x0 + (at + i).to_f64() * dx }
+        let b = manday.kernel.Kernel.block(xs, y, limit)
+        for i in 0..std.num.min(manday.kernel.LANES, w - at) {
+            let c = if b.n[i] >= cap { manday.palette.INSIDE } else { table[manday.palette.shade(b.n[i], b.mag[i])] }
+            put(mut row, at + i, c)
+        }
+        at += manday.kernel.LANES
+    }
+}
+
+/// Renders `job` across the pool. Each row first checks that `live` still names the job's
+/// generation, so work that input has outdated stops within a row.
+pub fn render(job: Job, live: std.sync.Atomic<u64>) -> Outcome
+    needs { std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
+    let began = std.sys.Clock.now()
+    let step = job.ticket.stage.step()
+    let w = samples(job.w, step)
+    let h = samples(job.h, step)
+    let cols: u64 = w
+    let rows: u64 = h
+    let wide: u64 = job.w
+    let high: u64 = job.h
+    let aspect = wide.to_f64() / high.to_f64()
+    let span: f64 = job.view.span
+    let dx = span * aspect / cols.to_f64()
+    let dy = span / rows.to_f64()
+    let x0 = job.view.re() + (0.5 - cols.to_f64() * 0.5) * dx
+    let y0 = job.view.im() + (0.5 - rows.to_f64() * 0.5) * dy
+    let table = job.palette.table()
+    let px = Vec.zeroed_u8(cols * rows * 4)
+    let torn = std.sync.Atomic.new(false)
+    let gen = job.ticket.gen
+    let limit = job.limit
+    std.tasks.par_for_chunks_mut(mut px, cols * 4) { y, mut row =>
+        if live.load(.Acquire) == gen {
+            paint_row(x0, dx, y0 + y.to_f64() * dy, limit, table, mut row)
+        } else {
+            torn.store(true, .Release)
+        }
+    }
+    let ended = std.sys.Clock.now()
+    Outcome {
+        ticket: job.ticket
+        picture: Picture { view: job.view, aspect, w, h, px }
+        complete: !torn.load(.Acquire)
+        cost_ns: if ended > began { ended - began } else { 0 }
+    }
+}
+
+/// The optimistic frame: `old`'s pixels moved to where `view` puts them. Costs one lookup per
+/// pixel and iterates nothing. Parts that `old` never covered take the interior colour.
+pub fn guess(old: Picture, view: manday.viewport.View, w: manday.viewport.Dim, h: manday.viewport.Dim) -> Picture
+    needs { std.tasks.Tasks } {
+    let cols: u64 = w
+    let rows: u64 = h
+    let aspect = cols.to_f64() / rows.to_f64()
+    let from_w: u64 = old.w
+    let from_h: u64 = old.h
+    let from_span: f64 = old.view.span
+    let span: f64 = view.span
+    // Source sample = near + pixel * scale, along each axis. Subtracting the centres first keeps
+    // the precision that deep views need.
+    let kx = from_w.to_f64() / (from_span * old.aspect)
+    let ky = from_h.to_f64() / from_span
+    let sx = span * aspect / cols.to_f64() * kx
+    let sy = span / rows.to_f64() * ky
+    let bx = (view.re() - old.view.re()) * kx + from_w.to_f64() * 0.5 + (0.5 - cols.to_f64() * 0.5) * sx
+    let by = (view.im() - old.view.im()) * ky + from_h.to_f64() * 0.5 + (0.5 - rows.to_f64() * 0.5) * sy
+    let px = Vec.zeroed_u8(cols * rows * 4)
+    let src = old.px.view_of()
+    std.tasks.par_for_chunks_mut(mut px, cols * 4) { y, mut row =>
+        let fy = by + y.to_f64() * sy
+        let in_y = fy >= 0.0 && fy < from_h.to_f64()
+        let line = fy.to_u64() * from_w
+        for x in 0..cols {
+            let fx = bx + x.to_f64() * sx
+            if in_y && fx >= 0.0 && fx < from_w.to_f64() {
+                let at = (line + fx.to_u64()) * 4
+                put(mut row, x, manday.palette.Rgb { r: src[at], g: src[at + 1], b: src[at + 2] })
+            } else {
+                put(mut row, x, manday.palette.INSIDE)
+            }
+        }
+    }
+    Picture { view, aspect, w, h, px }
+}
+
+/// The render worker: takes jobs until the channel closes.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Outcome>, live: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks, std.sys.Clock, manday.kernel.Kernel } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        if done.send(render(job, live)) is .Err(_) { break }
+    }
+}

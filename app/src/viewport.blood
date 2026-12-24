@@ -1,0 +1,85 @@
+/// Where the window looks in the complex plane. Refinement types keep every view inside the
+/// range that `f64` can resolve, so no later arithmetic has to re-check it.
+namespace manday.viewport
+
+/// A window or image side in pixels.
+pub type Dim = u64 where self >= 1 && self <= 8192
+
+/// The visible height of the plane. The floor keeps neighbouring pixels about ten `f64` steps
+/// apart on a 1000-pixel-high window; below it the picture would dissolve into blocks.
+pub type Span = f64 where self >= 0.000000000002 && self <= 8.0
+
+/// A centre coordinate. The whole set lies within radius 2 of the origin.
+pub type Coord = f64 where self >= -4.0 && self <= 4.0
+
+/// An iteration limit.
+pub type Limit = u32 where self >= 16 && self <= 65536
+
+pub const MIN_SPAN: f64 = 0.000000000002
+pub const MAX_SPAN: f64 = 8.0
+pub const HOME_SPAN: f64 = 2.6
+
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub cx: Coord
+    pub cy: Coord
+    pub span: Span
+}
+
+/// The nearest legal span; NaN becomes the widest.
+pub fn span_near(x: f64) -> Span {
+    if x < MIN_SPAN { return Span(MIN_SPAN) }
+    Span.check(x) ?? Span(MAX_SPAN)
+}
+
+/// The nearest legal coordinate; NaN becomes the origin.
+pub fn coord_near(x: f64) -> Coord {
+    if x < -4.0 { return -4.0 }
+    if x > 4.0 { return 4.0 }
+    Coord.check(x) ?? Coord(0.0)
+}
+
+/// The nearest legal pixel count.
+pub fn dim_near(x: u64) -> Dim {
+    Dim.check(x) ?? (if x == 0 { Dim(1) } else { Dim(8192) })
+}
+
+/// The nearest legal iteration limit; NaN becomes the smallest.
+pub fn limit_near(x: f64) -> Limit {
+    if x >= 65536.0 { return 65536 }
+    Limit.check(x.to_u32()) ?? Limit(16)
+}
+
+pub fn home() -> View { View { cx: Coord(-0.65), cy: 0.0, span: Span(HOME_SPAN) } }
+
+/// The centre and visible height as plain numbers.
+pub fn View.re(view: View) -> f64 { view.cx }
+pub fn View.im(view: View) -> f64 { view.cy }
+pub fn View.height(view: View) -> f64 { view.span }
+
+/// Scales the span by `factor` and keeps the plane point under the pointer where it is. `u` and
+/// `v` are the pointer's offset from the window centre, in window heights. The point moves only
+/// when the new centre would leave `Coord`'s range.
+pub fn View.zoom_at(view: View, u: f64, v: f64, factor: f64) -> View {
+    let before: f64 = view.span
+    let span = span_near(before * factor)
+    let after: f64 = span
+    let shrink = before - after
+    View { cx: coord_near(view.re() + u * shrink), cy: coord_near(view.im() + v * shrink), span }
+}
+
+/// Moves the centre by `du`, `dv` window heights.
+pub fn View.pan(view: View, du: f64, dv: f64) -> View {
+    let s: f64 = view.span
+    View { cx: coord_near(view.re() + du * s), cy: coord_near(view.im() + dv * s), span: view.span }
+}
+
+/// How many times closer than the home view this is.
+pub fn View.magnification(view: View) -> f64 { HOME_SPAN / view.height() }
+
+/// Deeper views need more iterations to resolve their boundary. `boost` doubles or halves the
+/// automatic limit per step.
+pub fn View.limit(view: View, boost: i32) -> Limit {
+    let depth = std.f64.log2(std.f64.max(view.magnification(), 1.0))
+    limit_near((256.0 + 96.0 * depth) * std.f64.exp2(boost.to_f64()))
+}

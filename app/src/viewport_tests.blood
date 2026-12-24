@@ -1,0 +1,81 @@
+namespace manday.viewport.tests
+
+/// A float in `lo..=hi`, drawn on a fine grid so that failures shrink towards `lo`.
+fn between(mut t: std.Tape, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * t.pick(1000001).to_f64() / 1000000.0
+}
+
+fn any_view(mut t: std.Tape) -> manday.viewport.View {
+    manday.viewport.View {
+        cx: manday.viewport.coord_near(between(mut t, -2.0, 1.0))
+        cy: manday.viewport.coord_near(between(mut t, -1.5, 1.5))
+        span: manday.viewport.span_near(4.0 * std.f64.exp2(-between(mut t, 0.0, 40.0)))
+    }
+}
+
+test "zooming keeps the point under the pointer still" {
+    verify.property(seed: 11, trials: 2000) { mut t =>
+        let v = any_view(mut t)
+        let x = between(mut t, -1.0, 1.0)
+        let y = between(mut t, -0.5, 0.5)
+        let factor = between(mut t, 0.25, 4.0)
+        // Where the centre has to go. Outside `Coord` it is clamped, and the point does move.
+        let next: f64 = manday.viewport.span_near(v.height() * factor)
+        let shrink = v.height() - next
+        t.assume(std.f64.abs(v.re() + x * shrink) <= 4.0 && std.f64.abs(v.im() + y * shrink) <= 4.0)
+        let after = v.zoom_at(x, y, factor)
+        // A few f64 steps at the magnitude of the coordinates.
+        let slack = 0.000000000000004
+        std.f64.abs((v.re() + x * v.height()) - (after.re() + x * after.height())) <= slack
+            && std.f64.abs((v.im() + y * v.height()) - (after.im() + y * after.height())) <= slack
+    }
+}
+
+test "any input leaves the view inside its refinements" {
+    verify.property(seed: 12, trials: 2000) { mut t =>
+        let v = any_view(mut t)
+        for _i in 0..t.pick(12) {
+            // Raw bit patterns include NaN, infinities and subnormals.
+            let a = std.f64.from_bits(t.draw<u64>())
+            let b = std.f64.from_bits(t.draw<u64>())
+            v = if t.bool() { v.zoom_at(a, b, std.f64.from_bits(t.draw<u64>())) } else { v.pan(a, b) }
+        }
+        manday.viewport.Coord.check(v.re()) is .Some(_)
+            && manday.viewport.Coord.check(v.im()) is .Some(_)
+            && manday.viewport.Span.check(v.height()) is .Some(_)
+    }
+}
+
+test "the centre stops at the edge of the plane" {
+    let v = manday.viewport.View { cx: manday.viewport.Coord(-2.0), cy: 0.0, span: manday.viewport.Span(4.0) }
+    assert v.zoom_at(-1.0, 0.0, 0.25).re() == -4.0
+}
+
+test "panning there and back returns to the start" {
+    verify.property(seed: 13, trials: 1000) { mut t =>
+        let v = any_view(mut t)
+        let du = between(mut t, -0.5, 0.5)
+        let back = v.pan(du, 0.0).pan(-du, 0.0)
+        std.f64.abs(back.re() - v.re()) <= 0.000000000000002 && back.im() == v.im()
+    }
+}
+
+test "deeper views never get fewer iterations" {
+    verify.property(seed: 14, trials: 1000) { mut t =>
+        let v = any_view(mut t)
+        let boost = t.pick(13).to_i32() - 4
+        let near: u32 = v.zoom_at(0.0, 0.0, 0.5).limit(boost)
+        let far: u32 = v.limit(boost)
+        near >= far
+    }
+}
+
+test "refinements refuse what lies outside them" {
+    assert manday.viewport.Dim.check(0) is .None
+    assert manday.viewport.Dim.check(8193) is .None
+    assert manday.viewport.Span.check(0.0) is .None
+    assert manday.viewport.Coord.check(4.1) is .None
+    assert manday.viewport.Limit.check(15) is .None
+    let widest: u64 = manday.viewport.dim_near(1000000)
+    assert widest == 8192
+}
