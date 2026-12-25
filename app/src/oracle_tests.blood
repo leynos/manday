@@ -4,6 +4,7 @@ namespace manday.oracle.tests
 
 pub layer Scalar: manday.kernel.Kernel {
     fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> manday.kernel.Block { block_scalar(x, y, limit) }
+    fn colours(p: manday.palette.Palette) -> Vec<manday.palette.Rgb> { p.table() }
 }
 
 /// The iteration count of `cr + ci*i`, and `|z|^2` where it stopped.

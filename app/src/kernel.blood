@@ -1,5 +1,6 @@
-/// The escape-time kernel as an effect. Code that iterates `needs { Kernel }`; `main` provides the
-/// SIMD layer. `oracle_tests.blood` has a scalar one, which agrees with it bit for bit.
+/// The escape-time kernel, and the colours for its counts, as an effect. Code that iterates
+/// `needs { Kernel }`; `main` provides the SIMD layer. `oracle_tests.blood` has a scalar one, which
+/// agrees with it bit for bit.
 namespace manday.kernel
 
 /// Pixels per block: two AVX2 vectors, interleaved so that their latencies overlap.
@@ -16,10 +17,14 @@ pub struct Block { pub n: [f64; 8], pub mag: [f64; 8] }
 pub shareable service Kernel {
     /// Iterates `z^2 + c` for `c = (x[i], y)`.
     fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> Block;
+
+    /// The colours that `manday.palette.shade` picks from.
+    fn colours(p: manday.palette.Palette) -> Vec<manday.palette.Rgb>;
 }
 
 pub layer Kernel.Simd: Kernel {
     fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> Block { block_simd(x, y, limit) }
+    fn colours(p: manday.palette.Palette) -> Vec<manday.palette.Rgb> { p.table() }
 }
 
 /// Whether `c` lies in the main cardioid or the period-2 disc, which never escape.

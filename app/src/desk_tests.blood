@@ -3,11 +3,13 @@
 /// their assertions are about all interleavings of two rows, the window loop and shutdown.
 namespace manday.desk.tests
 
-/// A kernel whose every sample says which row it is from, at next to no cost.
+/// A kernel that costs next to nothing, so that a run is mostly scheduling. Every pixel is inside
+/// the set, so no colours are needed.
 layer Flat: manday.kernel.Kernel {
     fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> manday.kernel.Block {
-        manday.kernel.Block { n: [1.0; 8], mag: [300.0; 8] }
+        manday.kernel.Block { n: [std.f64.MAX; 8], mag: [0.0; 8] }
     }
+    fn colours(p: manday.palette.Palette) -> Vec<manday.palette.Rgb> { [] }
 }
 
 fn scene(h: u64) -> manday.render.Scene {

@@ -102,7 +102,7 @@ pub fn render(job: Job, live: std.sync.Atomic<u64>) -> Outcome
     let dy = span / rows.to_f64()
     let x0 = scene.view.re() + (0.5 - cols.to_f64() * 0.5) * dx
     let y0 = scene.view.im() + (0.5 - rows.to_f64() * 0.5) * dy
-    let table = scene.palette.table()
+    let table = manday.kernel.Kernel.colours(scene.palette)
     let px = Vec.zeroed_u8(cols * rows * 4)
     let torn = std.sync.Atomic.new(false)
     let gen = job.ticket.gen
