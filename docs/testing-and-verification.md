@@ -152,8 +152,11 @@ make schedules BLOOM=/path/to/bloom/bin/bloom
 
 A *preemption* takes the processor from a task that could have carried on. Most
 timing bugs need only one or two. The target allows one unless told otherwise,
-which takes seconds. For two, as in the table, pass `PREEMPTIONS=2` and wait
-about five minutes.
+which takes a minute or so. For two, as in the table, pass `PREEMPTIONS=2` and
+wait about a quarter of an hour.
+
+Bloom's [case study](https://github.com/leynos/bloom/blob/bloom-poc/docs/case-study-manday.md)
+tells how this went.
 
 ## What is not proved
 
@@ -161,9 +164,6 @@ about five minutes.
   preemptions could remain. Exploration uses two rows and two render workers.
 - **Weak memory.** Exploration assumes sequentially consistent memory. It finds
   an ordering that is too weak only where that leaves raw memory unprotected.
-- **The channels themselves.** Native code gives a one-item channel a lock-free
-  ring. Under exploration it is a queue behind a mutex, so what is tested is how
-  Manday uses its channels, not the ring.
 - **More than three inputs.** The model stops there. The protocol keeps no
   history beyond the current generation, so more should add nothing new, but
   that is an argument and not a proof.
