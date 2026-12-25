@@ -1,0 +1,136 @@
+/// The window and the worker together, on windows of a few pixels. Plain `blood test` runs each of
+/// these once; `make schedules` runs them under every schedule that could make a difference, so
+/// their assertions are about all interleavings of two rows, the window loop and shutdown.
+namespace manday.desk.tests
+
+/// A kernel whose every sample says which row it is from, at next to no cost.
+layer Flat: manday.kernel.Kernel {
+    fn block(x: [f64; 8], y: f64, limit: manday.viewport.Limit) -> manday.kernel.Block {
+        manday.kernel.Block { n: [1.0; 8], mag: [300.0; 8] }
+    }
+}
+
+fn scene(h: u64) -> manday.render.Scene {
+    manday.render.Scene { view: manday.viewport.home(), boost: 0, palette: .Ember, w: manday.viewport.dim_near(1), h: manday.viewport.dim_near(h) }
+}
+
+fn job(gen: u64, h: u64) -> manday.render.Job {
+    manday.render.Job { ticket: manday.session.Ticket { gen, stage: .Full, purpose: .Show }, scene: scene(h) }
+}
+
+/// Whether every pixel was painted: alpha is 0 until then.
+fn whole(px: Vec<u8>) -> bool {
+    let i: u64 = 3
+    while i < px.len() {
+        if px[i] == 0 { return false }
+        i += 4
+    }
+    true
+}
+
+test "a render that calls itself complete painted every row" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Flat } {
+        let live = std.sync.Atomic.new(1u64)
+        scope {
+            let input = fork { live.store(2, .Release) }
+            let out = manday.render.render(job(1, 2), live)
+            assert out.complete == whole(out.picture.px)
+            std.tasks.Task.join_ok(move input)
+        }
+    }
+}
+
+test "closing the desk always lets the worker go" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Flat } {
+        let jobs = std.sync.Channel.new<manday.render.Job>(1)
+        let done = std.sync.Channel.new<manday.render.Outcome>(1)
+        let live = std.sync.Atomic.new(1u64)
+        scope {
+            let worker = fork { manday.render.work(jobs, done, live) }
+            // The worker can be waiting for a job, painting, or waiting to hand over a result.
+            let _ = jobs.try_send(job(1, 1))
+            let _ = jobs.try_send(job(1, 1))
+            manday.desk.close(jobs, done, live)
+            std.tasks.Task.join_ok(move worker)
+            assert jobs.try_send(job(1, 1)) is .Err(_)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
+
+/// A window of 1 by `h` pixels that has just opened.
+fn opened(h: u64) -> manday.app.State {
+    let s = manday.app.State.new(1.0, h.to_f64())
+    s.w = manday.viewport.dim_near(1)
+    s.h = manday.viewport.dim_near(h)
+    s.ahead = false
+    // Frames are known to be cheap, so there are no coarser stages.
+    s.cost_ns = 1
+    s.cost_px = h
+    s
+}
+
+/// Zooms in, as input does.
+fn zoom(mut s: manday.app.State) {
+    s.view = s.view.zoom_at(0.0, 0.0, 0.5)
+    s.moved = true
+}
+
+/// What must hold after every turn: whatever the window calls real is whole, and is the view that
+/// it is at.
+fn sound(s: manday.app.State, store: manday.store.Store) -> bool {
+    if !(s.session.shown() is .Real) { return true }
+    let .Some(p) = store.shown else { return false }
+    p.scene == s.scene() && whole(p.px)
+}
+
+test "input during a render never leaves a stale or torn picture on screen" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Flat } {
+        let s = opened(2)
+        let store = manday.store.Store.new(0)
+        let jobs = std.sync.Channel.new<manday.render.Job>(1)
+        let done = std.sync.Channel.new<manday.render.Outcome>(1)
+        let live = std.sync.Atomic.new(s.session.generation())
+        scope {
+            let worker = fork { manday.render.work(jobs, done, live) }
+            let _ = manday.desk.turn(mut s, mut store, jobs, done, live)
+            assert sound(s, store)
+            zoom(mut s)
+            for _ in 0..2 {
+                let _ = manday.desk.turn(mut s, mut store, jobs, done, live)
+                assert sound(s, store)
+            }
+            manday.desk.close(jobs, done, live)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
+
+test "input that outdates a render ahead of it never stores a torn picture" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Flat } {
+        let s = opened(2)
+        // The window has what it wants, so the worker renders ahead.
+        s.moved = false
+        s.session.recall()
+        let store = manday.store.Store.new(1_000)
+        let jobs = std.sync.Channel.new<manday.render.Job>(1)
+        let done = std.sync.Channel.new<manday.render.Outcome>(1)
+        let live = std.sync.Atomic.new(s.session.generation())
+        let later = scene(2)
+        later.boost = 1
+        scope {
+            let worker = fork { manday.render.work(jobs, done, live) }
+            if s.session.speculate() is .Some(ticket) { let _ = jobs.try_send(manday.render.Job { ticket, scene: later }) }
+            zoom(mut s)
+            for _ in 0..2 { let _ = manday.desk.turn(mut s, mut store, jobs, done, live) }
+            assert !store.recall(later, []) || (store.shown is .Some(p) && whole(p.px))
+            manday.desk.close(jobs, done, live)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
