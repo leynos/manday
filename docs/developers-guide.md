@@ -8,6 +8,10 @@ Run these before every commit:
 make check lint test
 ```
 
+After a change to `desk`, `render` or `session`, run `make schedules` as well. It
+needs [Bloom](https://github.com/leynos/bloom); see
+[Schedule exploration](testing-and-verification.md#schedule-exploration).
+
 `make build` produces `./manday`. The first run of any target calls `make deps`,
 which downloads wgpu-native and checks its SHA-256, and checks out Blood's own
 `ui`, `abi` and `verify` packages at a pinned commit. They are used, unmodified,

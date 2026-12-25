@@ -1,5 +1,7 @@
 # Blood 0.0.22 is expected on PATH; override with `make BLOOD=/path/to/blood`.
 BLOOD ?= blood
+# The patched Blood that explores schedules: https://github.com/leynos/bloom
+BLOOM ?= bloom
 
 WGPU_VERSION := v29.0.1.1
 WGPU_SHA256 := 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
@@ -15,7 +17,7 @@ BLOOD_COMMIT := 0d07ddcf89721ce27cff19f8a346029fc0f28937
 
 export BLOOD_CC := $(CURDIR)/tools/wgpu-cc
 
-.PHONY: all build run check lint test deps
+.PHONY: all build run check lint test schedules deps
 
 all: check lint test build
 
@@ -33,6 +35,13 @@ lint: deps
 
 test: deps
 	$(BLOOD) test app
+
+# The renderer under every schedule, then the window loop and the worker under every schedule that
+# preempts at most PREEMPTIONS times. One takes seconds; two takes many minutes.
+PREEMPTIONS ?= 1
+schedules: deps
+	$(BLOOM) test app -k "a render that calls itself complete" --explore
+	$(BLOOM) test app -k manday.desk --explore --max-preemptions $(PREEMPTIONS) --max-schedules 1000000
 
 deps: $(WGPU)/lib/libwgpu_native.so pkg/.ready
 

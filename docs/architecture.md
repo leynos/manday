@@ -42,19 +42,20 @@ flowchart LR
 ```
 
 The thick arrows are channels that hold one item each. The dotted one is an
-atomic integer. `main` joins the two sides, and is the only module that knows
-about both.
+atomic integer. `desk` joins the two sides, and `main` connects them to a real
+window and a worker thread.
 
 | Module     | Job                                                         |
 | ---------- | ----------------------------------------------------------- |
 | `viewport` | View arithmetic and the zoom ladder, in refinement types    |
-| `kernel`   | The escape-time iteration, as a `Kernel` service            |
+| `kernel`   | The escape-time iteration and colours, as a service         |
 | `palette`  | Escape counts to colours                                    |
 | `render`   | Rendering a scene, and placing old pixels in a new one      |
 | `session`  | The optimistic protocol, without pixels, threads or clocks  |
 | `ahead`    | The list of views that input is likely to ask for           |
 | `store`    | Finished pictures, and guesses pieced together from them    |
 | `app`      | Input handling and drawing; it neither renders nor waits    |
+| `desk`     | One turn of the window loop, and shutdown, without a window |
 | `main`     | The loop that connects the window, the store and the worker |
 
 ## What happens when you scroll

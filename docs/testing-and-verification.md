@@ -23,12 +23,14 @@ flowchart TD
     types -- "still going" --> props{"🎲 Property tests"}
     props -- "still going" --> model{"♟️ Model checking"}
     model -- "still going" --> conform{"🪞 Conformance"}
-    conform -- "still going" --> eyes{"👀 Driving<br/>the real window"}
+    conform -- "still going" --> sched{"🧵 Schedule<br/>exploration"}
+    sched -- "still going" --> eyes{"👀 Driving<br/>the real window"}
 
     types -- "impossible value,<br/>hidden side effect" --> squash["💥 Squashed"]
     props -- "wrong arithmetic" --> squash
     model -- "wrong protocol" --> squash
     conform -- "right protocol,<br/>wrong code" --> squash
+    sched -- "unlucky timing" --> squash
     eyes -- "wrong picture" --> squash
 ```
 
@@ -38,6 +40,7 @@ flowchart TD
 | Is the arithmetic right for any input?          | Property tests            |
 | Is the fast kernel the same as the clear one?   | Property tests, an oracle |
 | Can the window lie about what is real?          | Model checking            |
+| Can threads and channels break the protocol?    | Schedule exploration      |
 | Does the code do what the model says?           | Conformance               |
 | Would the checks notice if we got it wrong?     | Mutants                   |
 | Does it look right and feel quick?              | A person, so far          |
@@ -126,14 +129,42 @@ flowchart LR
     m4["🧟 Never free the worker"] --> c4["🚨 never becomes sharp"]
 ```
 
+## Schedule exploration
+
+The model assumes that jobs and results arrive as sent. The tests in
+`desk_tests.blood` drop that assumption: they run `desk`, the worker, the
+renderer and the channels together, on windows of a pixel or two.
+
+`make test` runs each once, on real threads. With
+[Bloom](https://github.com/leynos/bloom), a patched Blood, they run under many
+schedules, chosen so that nothing depends on luck:
+
+```bash
+make schedules BLOOM=/path/to/bloom/bin/bloom
+```
+
+| Claim                                              | Explored               |
+| -------------------------------------------------- | ---------------------- |
+| A render that calls itself complete is whole       | Every schedule         |
+| Closing the window always lets the worker go       | At most one preemption |
+| Input never leaves a stale or torn picture on show | At most one preemption |
+| Input never puts a torn picture in the store       | At most one preemption |
+
+A *preemption* takes the processor from a task that could have carried on. Most
+timing bugs need only one or two. `PREEMPTIONS=2` looks further, but takes many
+minutes.
+
 ## What is not proved
 
-- **Threads and channels.** The model assumes that jobs and results arrive as
-  sent. The parallel renderer is tested, but its interleavings are not explored.
+- **Every timing.** Apart from the renderer's, a bug that needs two or more
+  preemptions could remain. Exploration uses two rows and two render workers,
+  and assumes sequentially consistent memory, so it would miss an ordering such
+  as `.Release` that is too weak.
 - **More than three inputs.** The model stops there. The protocol keeps no
   history beyond the current generation, so more should add nothing new, but
   that is an argument and not a proof.
-- **The main loop.** `main.blood` has no automated test.
+- **The main loop.** Its protocol is in `desk` and is tested, but the rest of
+  `main.blood`, which deals with the window and frame timing, is not.
 - **The window.** It has been driven by hand-written scripts on a virtual
   display with a software renderer, and the screenshots inspected by eye. These
   scripts are not in the repository.
@@ -147,3 +178,5 @@ flowchart LR
 - New kernel: test it against the scalar oracle.
 - New protocol step: extend the model first, then `Session`, then the
   conformance test, and add a mutant that breaks the new rule.
+- New channel or atomic: add a scenario to `desk_tests.blood`, and run
+  `make schedules`.
