@@ -158,9 +158,12 @@ about five minutes.
 ## What is not proved
 
 - **Every timing.** Apart from the renderer's, a bug that needs three or more
-  preemptions could remain. Exploration uses two rows and two render workers,
-  and assumes sequentially consistent memory, so it would miss an ordering such
-  as `.Release` that is too weak.
+  preemptions could remain. Exploration uses two rows and two render workers.
+- **Weak memory.** Exploration assumes sequentially consistent memory. It finds
+  an ordering that is too weak only where that leaves raw memory unprotected.
+- **The channels themselves.** Native code gives a one-item channel a lock-free
+  ring. Under exploration it is a queue behind a mutex, so what is tested is how
+  Manday uses its channels, not the ring.
 - **More than three inputs.** The model stops there. The protocol keeps no
   history beyond the current generation, so more should add nothing new, but
   that is an argument and not a proof.
