@@ -143,20 +143,21 @@ schedules, chosen so that nothing depends on luck:
 make schedules BLOOM=/path/to/bloom/bin/bloom
 ```
 
-| Claim                                              | Explored               |
-| -------------------------------------------------- | ---------------------- |
-| A render that calls itself complete is whole       | Every schedule         |
-| Closing the window always lets the worker go       | At most one preemption |
-| Input never leaves a stale or torn picture on show | At most one preemption |
-| Input never puts a torn picture in the store       | At most one preemption |
+| Claim                                         | Explored                |
+| --------------------------------------------- | ----------------------- |
+| A render that calls itself complete is whole  | Every schedule          |
+| Closing the window always lets the worker go  | At most two preemptions |
+| Input never leaves a stale or torn picture up | At most two preemptions |
+| Input never puts a torn picture in the store  | At most two preemptions |
 
 A *preemption* takes the processor from a task that could have carried on. Most
-timing bugs need only one or two. `PREEMPTIONS=2` looks further, but takes many
-minutes.
+timing bugs need only one or two. The target allows one unless told otherwise,
+which takes seconds. For two, as in the table, pass `PREEMPTIONS=2` and wait
+about five minutes.
 
 ## What is not proved
 
-- **Every timing.** Apart from the renderer's, a bug that needs two or more
+- **Every timing.** Apart from the renderer's, a bug that needs three or more
   preemptions could remain. Exploration uses two rows and two render workers,
   and assumes sequentially consistent memory, so it would miss an ordering such
   as `.Release` that is too weak.

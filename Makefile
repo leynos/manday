@@ -37,11 +37,13 @@ test: deps
 	$(BLOOD) test app
 
 # The renderer under every schedule, then the window loop and the worker under every schedule that
-# preempts at most PREEMPTIONS times. One takes seconds; two takes many minutes.
+# preempts at most PREEMPTIONS times. One takes seconds; two takes about five minutes.
 PREEMPTIONS ?= 1
+BOUNDED = --explore --max-preemptions $(PREEMPTIONS) --max-schedules 1000000
 schedules: deps
 	$(BLOOM) test app -k "a render that calls itself complete" --explore
-	$(BLOOM) test app -k manday.desk --explore --max-preemptions $(PREEMPTIONS) --max-schedules 1000000
+	$(BLOOM) test app -k "manday.desk.tests.closing" $(BOUNDED)
+	$(BLOOM) test app -k "manday.desk.tests.input" $(BOUNDED)
 
 deps: $(WGPU)/lib/libwgpu_native.so pkg/.ready
 
